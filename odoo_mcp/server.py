@@ -40,6 +40,7 @@ from odoo_mcp.tools import listing_history as listing_history_mod
 from odoo_mcp.tools import missed_deals as missed_deals_mod
 from odoo_mcp.tools import pending_decisions as pending_decisions_mod
 from odoo_mcp.tools import portfolio_summary as portfolio_summary_mod
+from odoo_mcp.tools import price_index as price_index_mod
 from odoo_mcp.tools import recent_activity as recent_activity_mod
 from odoo_mcp.tools import search_gear as search_gear_mod
 from odoo_mcp.tools import search_listings as search_listings_mod
@@ -318,6 +319,51 @@ def listing_history(
         include_archived=include_archived,
         limit=limit,
         offset=offset,
+    )
+
+
+@mcp.tool()
+@cached
+def price_index(
+    model_type: str = "Guitar",
+    brand: str = "",
+    query: str = "",
+    model_id: int | None = None,
+    is_available: bool | None = None,
+    published_after: str = "2025-01-01",
+    published_before: str = "",
+    group_by: str = "quarter",
+    min_listings: int = 8,
+    max_lag_days: int | None = None,
+    exclude_own: bool = True,
+    include_archived: bool = False,
+) -> str:
+    """Track asking prices over time at constant model mix (100 = each model's own median).
+
+    No filter is required: by default it covers every guitar and returns statistics only.
+    ``model_type`` is ``Guitar``, ``Pedal``, ``Pickup``, ``Parts``, ``Amp`` or ``Hardware``;
+    pass an empty string for all types, notably with a non-guitar ``model_id``. ``query``
+    is a partial model name. ``is_available`` null means no filter. ``published_after`` is
+    inclusive and ``published_before`` exclusive (YYYY-MM-DD). ``group_by`` is ``month`` or
+    ``quarter``. Models with fewer than ``min_listings`` (at least 2) are left out.
+    ``max_lag_days`` keeps listings entered in Odoo at most that many days after
+    publication; Odoo entry dates start in April 2026 (bulk import), so it empties earlier
+    periods. Calls with different dates or filters are not comparable point by point.
+    """
+    return price_index_mod.run(
+        get_connection_from_env(),
+        model_type=model_type,
+        brand=brand,
+        query=query,
+        model_id=model_id,
+        is_available=is_available,
+        published_after=published_after,
+        published_before=published_before,
+        group_by=group_by,
+        min_listings=min_listings,
+        max_lag_days=max_lag_days,
+        exclude_own=exclude_own,
+        include_archived=include_archived,
     )
 
 
