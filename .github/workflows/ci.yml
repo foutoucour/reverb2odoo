@@ -34,11 +34,13 @@ jobs:
       - name: Install dependencies
         run: uv sync --dev
 
+      - name: Install Playwright Chromium
+        run: uv run playwright install --with-deps chromium
+
       - name: Run tests
-        id: tests
-        run: |
-          uv run pytest --tb=short --junitxml=results.xml -q 2>&1 | tee pytest-output.txt
-          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+        # An explicit bash shell enables pipefail, so a pytest failure is not masked by tee.
+        shell: bash
+        run: uv run pytest --tb=short --junitxml=results.xml -q 2>&1 | tee pytest-output.txt
 
       - name: Upload test results
         if: always()
