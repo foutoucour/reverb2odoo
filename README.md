@@ -74,7 +74,8 @@ Fetch a single item by URI without invoking a tool:
 | `search_models` | `query`, `sort_by` (`weighted_score`/`p50`/`name`), `limit` (default 20) | Model cards sorted by the chosen key |
 | `get_model` | `name_or_id` | Full model spec with all linked gear and listings |
 | `get_gear` | `gear_id` | Single gear detail with scores, notes, and listing history (plus reverse-link to its source kit if any) |
-| `get_listing` | `listing_id` | Single listing detail (archived included): model/gear links, price, scores, candidate and model wanna/too_expensive flags |
+| `get_listing` | `listing_id` | Single listing detail (archived included): model/gear links, price, availability, scores, candidate and model wanna/too_expensive flags |
+| `listing_history` | `model_id`, `query`, `brand` (at least one required), `is_available` (default `False`; `null` = no filter), `platform`, `published_after` (inclusive), `published_before` (exclusive), `group_by` (`month`/`quarter`/`none`), `exclude_own` (default `True`), `include_archived` (default `False`), `limit` (default 100, max 500), `offset` | Asking-price count, p25, median and p75 per publication period, plus a paged table of deduplicated listings. Flags non-Reverb listings marked unavailable, because `validate` never checks them |
 | `get_kit` | `kit_id` | Single kit build with parts grouped by supplier, status badges, and a grand total |
 | `get_brand` | `name` | Brand card with description and linked x_models |
 | `get_tag` | `name_or_id` | Weighted tag detail: score, group multiply, and linked x_models |
@@ -132,10 +133,6 @@ ODOO_PASSWORD=your-password
 ODOO_MCP_CACHE_TTL_SECONDS=300   # default 5 min
 ODOO_MCP_CACHE_MAX_SIZE=128      # default LRU cap
 ```
-
-> **Tip**: create a dedicated read-only Odoo user and use those credentials.
-> The code path is read-only, but the credentials themselves still allow
-> writes — a read-only user closes that gap.
 
 #### 2. Pick a run mode
 
@@ -248,24 +245,6 @@ In Claude Desktop chat:
 uv sync
 ```
 
-### Locking dependencies
-
-`uv.lock` must resolve against public PyPI — CI runs on GitHub-hosted runners,
-which cannot reach any corporate package mirror. If your shell exports
-`UV_INDEX_URL` / `UV_DEFAULT_INDEX` (or you have a default index in
-`~/.config/uv/uv.toml`), override them when locking:
-
-```bash
-UV_INDEX_URL=https://pypi.org/simple \
-UV_DEFAULT_INDEX=https://pypi.org/simple \
-  uv lock --no-config
-```
-
-Those environment variables outrank a `[[tool.uv.index]]` block in
-`pyproject.toml`, so the project cannot pin the index on your behalf.
-`tests/test_uv_lock.py` fails the build if a non-PyPI host reaches the
-lockfile.
-
 ## Configuration
 
 Set the following environment variables with your Odoo credentials:
@@ -311,13 +290,13 @@ uv run reverb2odoo sync --all --include-sold                     # all models, s
 Starting from existing `x_listing` records that have a Reverb URL, fetch the current listing data and update fields
 that have drifted (price, availability, shipping, etc.). Only updates existing records — never creates new ones.
 
-By default **sold/ended** listings are skipped. Pass `--include-sold` to validate them as well (useful to mark stale entries as unavailable).
+**Sold/ended** listings are always marked unavailable. Pass `--include-sold` to refresh their other fields (price, offers, etc.) as well.
 
 Archived listings are validated as well; updates never un-archive them.
 
 ```bash
 uv run reverb2odoo validate "Frank Brothers Arcane"
-uv run reverb2odoo validate --all --include-sold   # also validate sold listings
+uv run reverb2odoo validate --all --include-sold   # also refresh other fields of sold listings
 ```
 
 ### `set-default-currency` — Set CAD as the default currency on a model
