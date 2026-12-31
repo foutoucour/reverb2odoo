@@ -61,7 +61,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["odoo_mcp", "reverb_scraper", "odoo_connector", "sync_model", "validate_model", "sync_categories", "cli"]
+known-first-party = ["odoo_mcp", "reverb_scraper", "odoo_connector", "sync_model", "validate_model", "cli"]
 
 [tool.recording]
 # Default record mode: "none" replays cassettes only (no network).

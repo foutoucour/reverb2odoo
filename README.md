@@ -134,10 +134,6 @@ ODOO_MCP_CACHE_TTL_SECONDS=300   # default 5 min
 ODOO_MCP_CACHE_MAX_SIZE=128      # default LRU cap
 ```
 
-> **Tip**: create a dedicated read-only Odoo user and use those credentials.
-> The code path is read-only, but the credentials themselves still allow
-> writes — a read-only user closes that gap.
-
 #### 2. Pick a run mode
 
 ##### Option A — Claude Desktop (typical)
@@ -294,13 +290,13 @@ uv run reverb2odoo sync --all --include-sold                     # all models, s
 Starting from existing `x_listing` records that have a Reverb URL, fetch the current listing data and update fields
 that have drifted (price, availability, shipping, etc.). Only updates existing records — never creates new ones.
 
-By default **sold/ended** listings are skipped. Pass `--include-sold` to validate them as well (useful to mark stale entries as unavailable).
+**Sold/ended** listings are always marked unavailable. Pass `--include-sold` to refresh their other fields (price, offers, etc.) as well.
 
 Archived listings are validated as well; updates never un-archive them.
 
 ```bash
 uv run reverb2odoo validate "Frank Brothers Arcane"
-uv run reverb2odoo validate --all --include-sold   # also validate sold listings
+uv run reverb2odoo validate --all --include-sold   # also refresh other fields of sold listings
 ```
 
 ### `set-default-currency` — Set CAD as the default currency on a model
