@@ -36,6 +36,7 @@ from odoo_mcp.tools import get_kit as get_kit_mod
 from odoo_mcp.tools import get_listing as get_listing_mod
 from odoo_mcp.tools import get_model as get_model_mod
 from odoo_mcp.tools import get_tag as get_tag_mod
+from odoo_mcp.tools import listing_history as listing_history_mod
 from odoo_mcp.tools import missed_deals as missed_deals_mod
 from odoo_mcp.tools import pending_decisions as pending_decisions_mod
 from odoo_mcp.tools import portfolio_summary as portfolio_summary_mod
@@ -274,6 +275,49 @@ def search_listings(
         status=status,
         is_candidate=is_candidate,
         too_expensive=too_expensive,
+    )
+
+
+@mcp.tool()
+@cached
+def listing_history(
+    model_id: int | None = None,
+    query: str = "",
+    brand: str = "",
+    is_available: bool | None = False,
+    platform: str = "",
+    published_after: str = "",
+    published_before: str = "",
+    group_by: str = "quarter",
+    exclude_own: bool = True,
+    include_archived: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+) -> str:
+    """List listings with publication dates and asking-price medians per period.
+
+    Requires at least one of ``model_id``, ``query`` (partial model name) or ``brand``.
+    ``is_available`` defaults to False (no longer available); pass null for no filter.
+    ``published_after`` is inclusive and ``published_before`` exclusive (YYYY-MM-DD).
+    ``group_by`` is ``month``, ``quarter`` or ``none``. Archived listings and listings
+    linked to owned gear are excluded by default. ``limit`` (max 500) and ``offset``
+    page the rows only: statistics cover every match. Prices are asking prices, not
+    sale prices, and exclude shipping.
+    """
+    return listing_history_mod.run(
+        get_connection_from_env(),
+        model_id=model_id,
+        query=query,
+        brand=brand,
+        is_available=is_available,
+        platform=platform,
+        published_after=published_after,
+        published_before=published_before,
+        group_by=group_by,
+        exclude_own=exclude_own,
+        include_archived=include_archived,
+        limit=limit,
+        offset=offset,
     )
 
 

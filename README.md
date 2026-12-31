@@ -74,7 +74,8 @@ Fetch a single item by URI without invoking a tool:
 | `search_models` | `query`, `sort_by` (`weighted_score`/`p50`/`name`), `limit` (default 20) | Model cards sorted by the chosen key |
 | `get_model` | `name_or_id` | Full model spec with all linked gear and listings |
 | `get_gear` | `gear_id` | Single gear detail with scores, notes, and listing history (plus reverse-link to its source kit if any) |
-| `get_listing` | `listing_id` | Single listing detail (archived included): model/gear links, price, scores, candidate and model wanna/too_expensive flags |
+| `get_listing` | `listing_id` | Single listing detail (archived included): model/gear links, price, availability, scores, candidate and model wanna/too_expensive flags |
+| `listing_history` | `model_id`, `query`, `brand` (at least one required), `is_available` (default `False`; `null` = no filter), `platform`, `published_after` (inclusive), `published_before` (exclusive), `group_by` (`month`/`quarter`/`none`), `exclude_own` (default `True`), `include_archived` (default `False`), `limit` (default 100, max 500), `offset` | Asking-price count, p25, median and p75 per publication period, plus a paged table of deduplicated listings. Flags non-Reverb listings marked unavailable, because `validate` never checks them |
 | `get_kit` | `kit_id` | Single kit build with parts grouped by supplier, status badges, and a grand total |
 | `get_brand` | `name` | Brand card with description and linked x_models |
 | `get_tag` | `name_or_id` | Weighted tag detail: score, group multiply, and linked x_models |

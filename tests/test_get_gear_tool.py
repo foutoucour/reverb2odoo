@@ -184,18 +184,22 @@ def test_render_listing_detail_omits_notes_when_false() -> None:
     assert "**Notes**:" not in result
 
 
-def test_render_listing_detail_availability_flags() -> None:
-    listing = _make_listing(x_is_available=True, x_can_accept_offers=True, x_is_taxed=True)
-    result = _render_listing_detail(listing)
-    assert "available" in result
-    assert "accepts offers" in result
-    assert "taxed" in result
-
-
-def test_render_listing_detail_unavailable_when_all_false() -> None:
-    listing = _make_listing(x_is_available=False, x_can_accept_offers=False, x_is_taxed=False)
-    result = _render_listing_detail(listing)
-    assert "unavailable" in result
+@pytest.mark.parametrize(
+    "available, offers, taxed, expected",
+    [
+        pytest.param(True, True, True, "| available, accepts offers, taxed", id="all-flags"),
+        pytest.param(True, False, False, "| available", id="available-only"),
+        pytest.param(False, True, False, "| unavailable, accepts offers", id="offers-only"),
+        pytest.param(False, False, True, "| unavailable, taxed", id="taxed-only"),
+        pytest.param(False, False, False, "| unavailable", id="no-flags"),
+    ],
+)
+def test_render_listing_detail_always_shows_availability(
+    available: bool, offers: bool, taxed: bool, expected: str
+) -> None:
+    listing = _make_listing(x_is_available=available, x_can_accept_offers=offers, x_is_taxed=taxed)
+    price_line = _render_listing_detail(listing).splitlines()[1]
+    assert price_line.endswith(expected)
 
 
 # ---------------------------------------------------------------------------

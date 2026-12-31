@@ -80,14 +80,12 @@ def _render_listing_detail(listing: ListingRecord) -> str:
     price_score = _scalar(listing.x_studio_price_score)
     notes = _scalar(listing.x_studio_notes)
 
-    availability_flags: list[str] = []
-    if listing.x_is_available:
-        availability_flags.append("available")
+    availability_flags = ["available" if listing.x_is_available else "unavailable"]
     if listing.x_can_accept_offers:
         availability_flags.append("accepts offers")
     if listing.x_is_taxed:
         availability_flags.append("taxed")
-    flags_str = ", ".join(availability_flags) if availability_flags else "unavailable"
+    flags_str = ", ".join(availability_flags)
 
     lines: list[str] = [
         f"### Listing id={listing.id} [{status}] on {platform}",
