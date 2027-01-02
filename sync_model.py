@@ -745,6 +745,24 @@ def _apply_updates(conn, report: list[dict]) -> tuple[int, int]:
     return updated, created
 
 
+def _describe_error(error: Exception) -> str:
+    """Return the exception type and the first line of its message."""
+    first_line = str(error).partition("\n")[0]
+    return f"{type(error).__name__}: {first_line}"
+
+
+def _print_failed_models(failed_models: list[dict[str, Any]], action: str) -> None:
+    """List the models that could not be *action* (e.g. "synced"), with the error for each."""
+    _console.print()
+    _console.print(f"  [bold red]{len(failed_models)} model(s) could not be {action}:[/bold red]")
+    for data in failed_models:
+        _console.print(
+            f"    [dim]{data['model_id']}[/dim]  {escape(data['model_name'])}"
+            f"  [dim]({escape(data['error'])})[/dim]",
+            soft_wrap=True,
+        )
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -961,11 +979,12 @@ def cli(
                     # catch all to avoid crashing the whole batch
                     # It is hard to predict what might go wrong in the scraping phase,
                     # and we want to continue processing other models even if one fails.
-                    except Exception:  # noqa
+                    except Exception as e:  # noqa
                         mi = all_model_info[idx]
+                        error = _describe_error(e)
                         _console.print(
                             f"  [bold red]✗[/bold red] [red]Error collecting data for"
-                            f" '{escape(mi['name'])}' (id={mi['id']})[/red]"
+                            f" '{escape(mi['name'])}' (id={mi['id']}): {escape(error)}[/red]"
                         )
                         collected[idx] = {
                             "model_id": mi["id"],
@@ -976,6 +995,7 @@ def cli(
                             "report": [],
                             "update_count": 0,
                             "create_count": 0,
+                            "error": error,
                         }
                     progress.advance(task)
 
@@ -983,6 +1003,9 @@ def cli(
         total_updated = 0
         total_created = 0
         for i, data in enumerate(collected, 1):
+            if "error" in data:
+                continue  # listed in the final summary
+
             total_actions = data["update_count"] + data["create_count"]
 
             # Compact one-liner for models with nothing to do
@@ -1021,6 +1044,12 @@ def cli(
             logger.success("Done — updated: {}  |  created: {}", upd, crt)
             total_updated += upd
             total_created += crt
+
+        failed_models = [data for data in collected if "error" in data]
+        if failed_models:
+            _print_failed_models(failed_models, "synced")
+            # Non-zero so the daily workflow reports the gap instead of looking successful.
+            ctx.exit(1)
 
         logger.success(
             "All models synced — updated: {}  |  created: {} total.",

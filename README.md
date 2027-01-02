@@ -280,6 +280,9 @@ Sync **never creates `x_gear` records** — those are created manually in Odoo w
 
 By default only **live** listings are searched. Pass `--include-sold` to also include sold/ended listings.
 
+If a model's data cannot be collected, `sync --all` and `sync --wanna` carry on with the others, list the failed models
+and their errors at the end, and exit with status 1. The daily workflow then opens a PR with the log.
+
 ```bash
 uv run reverb2odoo sync "Frank Brothers Arcane"
 uv run reverb2odoo sync "Frank Brothers Arcane" --include-sold   # also include sold
