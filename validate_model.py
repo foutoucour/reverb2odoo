@@ -456,6 +456,18 @@ def _print_updated_summary(updated_items: list[dict]) -> None:
         )
 
 
+def _print_failed_models(failed_models: list[dict[str, Any]]) -> None:
+    """List the models whose listings could not be checked, with the error for each."""
+    _console.print()
+    _console.print(f"  [bold red]{len(failed_models)} model(s) could not be checked:[/bold red]")
+    for data in failed_models:
+        _console.print(
+            f"    [dim]{data['model_id']}[/dim]  {escape(data['model_name'])}"
+            f"  [dim]({escape(data['error'])})[/dim]",
+            soft_wrap=True,
+        )
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -711,10 +723,12 @@ def cli(
                     # catch all to avoid crashing the whole batch
                     # It is hard to predict what might go wrong in the scraping phase,
                     # and we want to continue processing other models even if one fails.
-                    except Exception:  # noqa
+                    except Exception as e:  # noqa
+                        first_line = str(e).partition("\n")[0]
+                        error = f"{type(e).__name__}: {first_line}"
                         progress.console.log(
                             f"[bold red]✗[/bold red] [red]Error collecting data for"
-                            f" '{escape(mi['name'])}' (id={mi['id']})[/red]"
+                            f" '{escape(mi['name'])}' (id={mi['id']}): {escape(error)}[/red]"
                         )
                         collected[idx] = {
                             "model_id": mi["id"],
@@ -724,6 +738,7 @@ def cli(
                             "reverb_data": {},
                             "report": [],
                             "update_count": 0,
+                            "error": error,
                         }
                     progress.advance(task)
 
@@ -731,6 +746,9 @@ def cli(
         total_updated = 0
         all_updated_items: list[dict] = []
         for i, data in enumerate(collected, 1):
+            if "error" in data:
+                continue  # listed in the final summary
+
             update_count = data["update_count"]
 
             # Compact one-liner for models with nothing to do
@@ -777,6 +795,7 @@ def cli(
             total_updated += len(updated_items)
 
         # Final consolidated summary -------------------------------------------
+        failed_models = [data for data in collected if "error" in data]
         _console.print()
         _console.rule("[bold]Final Summary[/bold]")
         if all_updated_items:
@@ -787,9 +806,13 @@ def cli(
                     f"    [dim]{item['id']}[/dim]  {escape(item['name'])}"
                     f"  [dim]({fields_str})[/dim]"
                 )
-        else:
+        elif not failed_models:
             _console.print("  [green]All records up to date — nothing to update.[/green]")
         _print_needs_review([data["report"] for data in collected])
+        if failed_models:
+            _print_failed_models(failed_models)
+            # Non-zero so the daily workflow reports the gap instead of looking successful.
+            ctx.exit(1)
         logger.success("All models validated — {} record(s) updated total.", total_updated)
         return
 

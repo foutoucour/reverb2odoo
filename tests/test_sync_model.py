@@ -1,11 +1,13 @@
 """Tests for sync_model — Reverb API calls recorded via VCR cassettes."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
 
 from models import ListingRecord
+from odoo_connector import ODOO_MAX_ATTEMPTS
 from sync_model import (
     DEFAULT_SHIPPING,
     LOG_VALUE_MAX_CHARS,
@@ -1671,8 +1673,6 @@ class TestFetchAllModels:
 
     def test_retries_on_empty_odoo_response(self):
         """search_read is retried when Odoo returns an empty response (JSONDecodeError)."""
-        import json
-
         conn = MagicMock()
         models_mock = MagicMock()
         models_mock.search_read.side_effect = [
@@ -1689,7 +1689,7 @@ class TestFetchAllModels:
 
         conn.get_model.side_effect = _get_model
 
-        with patch("sync_model.time.sleep"):
+        with patch("odoo_connector.time.sleep"):
             result = _fetch_all_models(conn, wanna_only=True)
 
         assert len(result) == 1
@@ -1698,8 +1698,6 @@ class TestFetchAllModels:
 
     def test_raises_after_max_retries_exhausted(self):
         """JSONDecodeError propagates once all retry attempts are exhausted."""
-        import json
-
         conn = MagicMock()
         models_mock = MagicMock()
         models_mock.search_read.side_effect = json.JSONDecodeError("Expecting value", "", 0)
@@ -1713,7 +1711,7 @@ class TestFetchAllModels:
 
         conn.get_model.side_effect = _get_model
 
-        with patch("sync_model.time.sleep"), pytest.raises(json.JSONDecodeError):
+        with patch("odoo_connector.time.sleep"), pytest.raises(json.JSONDecodeError):
             _fetch_all_models(conn)
 
 
@@ -2295,6 +2293,27 @@ class TestFetchListings:
         assert result[0].id == 1
         assert result[0].x_url == "https://reverb.com/item/1-g"
         assert result[0].x_model_id == (42, "M")
+
+    def test_retries_when_odoo_returns_an_unreadable_response(self):
+        conn, listing = self._mock_conn()
+        listing.search_read.side_effect = [
+            json.JSONDecodeError("Expecting value", "", 0),
+            [{"id": 1, "x_url": "https://reverb.com/item/1-g", "x_model_id": [42, "M"]}],
+        ]
+
+        with patch("odoo_connector.time.sleep"):
+            result = _fetch_listings(conn, model_id=42)
+
+        assert [r.id for r in result] == [1]
+
+    def test_raises_once_retries_are_exhausted(self):
+        conn, listing = self._mock_conn()
+        listing.search_read.side_effect = json.JSONDecodeError("Expecting value", "", 0)
+
+        with patch("odoo_connector.time.sleep"), pytest.raises(json.JSONDecodeError):
+            _fetch_listings(conn, model_id=42)
+
+        assert listing.search_read.call_count == ODOO_MAX_ATTEMPTS
 
     def test_returns_cross_model_listing_records(self):
         conn, listing = self._mock_conn(
