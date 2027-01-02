@@ -295,6 +295,9 @@ that have drifted (price, availability, shipping, etc.). Only updates existing r
 
 Archived listings are validated as well; updates never un-archive them.
 
+Notes are compared with the Reverb description by text only, in both `sync` and `validate`. Odoo rewrites the HTML it
+stores, so differences in markup or whitespace alone do not trigger an update.
+
 ```bash
 uv run reverb2odoo validate "Frank Brothers Arcane"
 uv run reverb2odoo validate --all --include-sold   # also refresh other fields of sold listings

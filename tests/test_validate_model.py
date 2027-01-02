@@ -140,6 +140,14 @@ class TestBuildValidationReport:
         assert "x_active" not in report[0]["changes"]
         assert "archived" in report[0]["warnings"]
 
+    def test_notes_wrapped_by_odoo_sanitizer_need_no_update(self):
+        entry = self._make_entry(x_studio_notes="<p>Great guitar</p>")
+        reverb_data = {entry.x_url: self._make_reverb(description=" Great guitar")}
+
+        report = _build_validation_report([entry], reverb_data)
+
+        assert report[0]["action"] == "ok"
+
     def test_up_to_date_entry(self):
         url = "https://reverb.com/item/1-g"
         entries = [self._make_entry(url=url)]
