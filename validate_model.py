@@ -55,6 +55,7 @@ from sync_model import (
     DEFAULT_SHIPPING,
     INCLUDE_ARCHIVED_CONTEXT,
     _compute_changes,
+    _describe_error,
     _download_image_base64,
     _fetch_all_models,
     _fetch_listings,
@@ -62,6 +63,7 @@ from sync_model import (
     _find_model,
     _loggable_changes,
     _preview_value,
+    _print_failed_models,
 )
 
 _console = Console()
@@ -456,18 +458,6 @@ def _print_updated_summary(updated_items: list[dict]) -> None:
         )
 
 
-def _print_failed_models(failed_models: list[dict[str, Any]]) -> None:
-    """List the models whose listings could not be checked, with the error for each."""
-    _console.print()
-    _console.print(f"  [bold red]{len(failed_models)} model(s) could not be checked:[/bold red]")
-    for data in failed_models:
-        _console.print(
-            f"    [dim]{data['model_id']}[/dim]  {escape(data['model_name'])}"
-            f"  [dim]({escape(data['error'])})[/dim]",
-            soft_wrap=True,
-        )
-
-
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -724,8 +714,7 @@ def cli(
                     # It is hard to predict what might go wrong in the scraping phase,
                     # and we want to continue processing other models even if one fails.
                     except Exception as e:  # noqa
-                        first_line = str(e).partition("\n")[0]
-                        error = f"{type(e).__name__}: {first_line}"
+                        error = _describe_error(e)
                         progress.console.log(
                             f"[bold red]✗[/bold red] [red]Error collecting data for"
                             f" '{escape(mi['name'])}' (id={mi['id']}): {escape(error)}[/red]"
@@ -810,7 +799,7 @@ def cli(
             _console.print("  [green]All records up to date — nothing to update.[/green]")
         _print_needs_review([data["report"] for data in collected])
         if failed_models:
-            _print_failed_models(failed_models)
+            _print_failed_models(failed_models, "checked")
             # Non-zero so the daily workflow reports the gap instead of looking successful.
             ctx.exit(1)
         logger.success("All models validated — {} record(s) updated total.", total_updated)
