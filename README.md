@@ -286,7 +286,7 @@ uv run reverb2odoo sync "Frank Brothers Arcane" --include-sold   # also include 
 uv run reverb2odoo sync --all --include-sold                     # all models, sold included
 ```
 
-### `validate` — Refresh existing listings from Reverb
+### `validate` — Refresh existing listings from their live ads
 
 Starting from existing `x_listing` records that have a Reverb URL, fetch the current listing data and update fields
 that have drifted (price, availability, shipping, etc.). Only updates existing records — never creates new ones.
@@ -298,7 +298,26 @@ Archived listings are validated as well; updates never un-archive them.
 ```bash
 uv run reverb2odoo validate "Frank Brothers Arcane"
 uv run reverb2odoo validate --all --include-sold   # also refresh other fields of sold listings
+uv run reverb2odoo validate --all --dry-run        # preview changes without writing to Odoo
 ```
+
+#### Guitars Canada and Kijiji
+
+`validate` also rechecks Guitars Canada and Kijiji ads, updating only their price and availability. It covers
+listings that are `watching` or `passed`, still marked available, and not archived.
+
+| Site | Available | Unavailable | Needs review |
+|---|---|---|---|
+| Guitars Canada (listing label) | For Sale, For Trade | Sold | Want to Buy, missing or unknown label |
+| Kijiji | Active | Expired, removed | Page not found, unknown status |
+
+Ads under **Needs review** are listed at the end of the run with a reason and a link. These cases also land there:
+
+- The price changed by more than 50%. Availability is still updated.
+- Several listings share one Guitars Canada thread, or that could not be checked. None of them are changed.
+- The page could not be loaded or read.
+
+Requests to each site are spaced two seconds apart, and each saved Guitars Canada `/posts/` link needs an extra one. Once an ad is marked unavailable it is not checked again.
 
 ### `set-default-currency` — Set CAD as the default currency on a model
 

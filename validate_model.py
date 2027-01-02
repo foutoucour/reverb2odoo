@@ -1,8 +1,12 @@
 """
-Validate and sanitize existing Odoo guitar entries against live Reverb data.
+Validate and sanitize existing Odoo guitar entries against their live ads.
 
 For each guitar entry linked to a model in Odoo that has a Reverb URL,
 fetch the current listing data from Reverb and update Odoo where needed.
+
+Watched and passed Guitars Canada and Kijiji ads that are still marked
+available get their price and availability refreshed too. Ads that cannot be
+read with confidence are left alone and listed under "Needs review".
 
 Unlike ``sync_model.py`` (which *searches* Reverb and creates new entries),
 this command starts from the **existing Odoo records** and refreshes them.
@@ -13,11 +17,17 @@ Use ``--all`` to validate every model in the database at once.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+from collections import Counter
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any
 
 import click
+import httpx
 from loguru import logger
 from rich import box
 from rich.console import Console
@@ -31,11 +41,19 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 
+from marketplace_reader import (
+    GUITARS_CANADA,
+    MarketplaceAd,
+    read_ads,
+    resolve_thread_keys,
+    site_for_url,
+)
 from models import ListingRecord
 from reverb_scraper import ReverbScraper
 from sync_model import (
     ARCHIVED_WARNING,
     DEFAULT_SHIPPING,
+    INCLUDE_ARCHIVED_CONTEXT,
     _compute_changes,
     _download_image_base64,
     _fetch_all_models,
@@ -55,6 +73,15 @@ _REVERB_ITEM_RE = re.compile(r"reverb\.com(?:/[a-z]{2})?/item/")
 #: Default number of worker threads for ``--all`` mode.
 DEFAULT_WORKERS = 4
 
+#: Listing statuses whose Guitars Canada and Kijiji ads are rechecked.
+_MARKETPLACE_STATUSES = ("watching", "passed")
+
+#: Larger price changes are more likely a typo or placeholder than a real change.
+MAX_PRICE_CHANGE_RATIO = 0.5
+
+#: Guitars Canada and Kijiji prices are only read in this currency.
+_MARKETPLACE_CURRENCY = "CAD"
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -64,6 +91,61 @@ DEFAULT_WORKERS = 4
 def _is_reverb_url(url: str) -> bool:
     """Return *True* if *url* points to a Reverb item listing."""
     return bool(_REVERB_ITEM_RE.search(url))
+
+
+def _is_marketplace_candidate(entry: ListingRecord) -> bool:
+    """Return *True* if *entry* is a Guitars Canada or Kijiji ad worth rechecking."""
+    return (
+        entry.x_status in _MARKETPLACE_STATUSES
+        and entry.x_is_available is True
+        and entry.x_active is not False
+        and site_for_url(entry.x_url or "") is not None
+    )
+
+
+@dataclass(frozen=True)
+class ThreadIndex:
+    """Which saved listings share a Guitars Canada thread.
+
+    One thread can sell several guitars, and its single label and price cannot describe them all.
+    An empty index knows nothing, so it reports a problem for every Guitars Canada URL.
+    """
+
+    key_by_url: Mapping[str, str | None] = dataclass_field(default_factory=dict)
+    listing_counts: Mapping[str, int] = dataclass_field(default_factory=dict)
+
+    @classmethod
+    def build(cls, listing_urls: list[str], key_by_url: Mapping[str, str | None]) -> ThreadIndex:
+        """Index *listing_urls*, one entry per listing, by their resolved threads."""
+        counts = Counter(key for url in listing_urls if (key := key_by_url.get(url)))
+        return cls(key_by_url=key_by_url, listing_counts=counts)
+
+    def problem(self, url: str) -> str | None:
+        """Explain why the ad at *url* may not describe one listing, or return ``None``."""
+        if site_for_url(url) != GUITARS_CANADA:
+            return None
+        key = self.key_by_url.get(url)
+        if key is None:
+            return "could not check whether other listings share this thread"
+        if self.listing_counts.get(key, 0) > 1:
+            return "several listings share this thread"
+        return None
+
+
+async def _fetch_thread_index(conn) -> ThreadIndex:
+    """Index the threads of every saved Guitars Canada listing, archived ones included.
+
+    If Odoo does not answer, Guitars Canada ads go to review and the Reverb checks carry on.
+    """
+    try:
+        rows = conn.get_model("x_listing").search_read(
+            [("x_url", "ilike", "guitarscanada.com")], ["x_url"], context=INCLUDE_ARCHIVED_CONTEXT
+        )
+    except (json.JSONDecodeError, httpx.HTTPError) as e:
+        logger.warning("Could not load Guitars Canada threads: {}", type(e).__name__)
+        return ThreadIndex()
+    urls = [row["x_url"] for row in rows]
+    return ThreadIndex.build(urls, await resolve_thread_keys(urls))
 
 
 # ---------------------------------------------------------------------------
@@ -112,13 +194,56 @@ async def _scrape_reverb_urls(
 # ---------------------------------------------------------------------------
 
 
+def _marketplace_price_problem(entry: ListingRecord, price: float) -> str | None:
+    """Explain why *price* should not be written to *entry*, or return ``None``."""
+    currency = entry.x_currency_id[1] if entry.x_currency_id else "no currency"
+    if currency != _MARKETPLACE_CURRENCY:
+        return f"ad is in {_MARKETPLACE_CURRENCY} but the listing is in {currency}"
+    saved = entry.x_price or 0
+    if saved > 0 and abs(price - saved) / saved > MAX_PRICE_CHANGE_RATIO:
+        return f"price changed from ${saved:,.2f} to ${price:,.2f}"
+    return None
+
+
+def _build_marketplace_item(
+    entry: ListingRecord, ad: MarketplaceAd, threads: ThreadIndex
+) -> dict[str, Any]:
+    """Build the report item for one Guitars Canada or Kijiji listing.
+
+    Only ``x_price`` and ``x_is_available`` are ever changed. Prices are kept exact: unlike
+    Reverb's they are not converted, so there is no currency noise to round away.
+    """
+    changes: dict[str, Any] = {}
+    review_reason = ad.review_reason or threads.problem(entry.x_url or "")
+
+    if review_reason is None:
+        if ad.price is not None and ad.price != entry.x_price:
+            review_reason = _marketplace_price_problem(entry, ad.price)
+            if review_reason is None:
+                changes["x_price"] = ad.price
+        if ad.is_available is False:
+            changes["x_is_available"] = False
+
+    action = "update" if changes else "skip" if review_reason else "ok"
+    return {
+        "entry": entry,
+        "reverb": None,
+        "changes": changes,
+        "warnings": [review_reason] if review_reason else [],
+        "action": action,
+        "review_reason": review_reason,
+    }
+
+
 def _build_validation_report(
     entries: list[ListingRecord],
     reverb_data: dict[str, dict],
     *,
     include_sold: bool = False,
+    marketplace_ads: dict[str, MarketplaceAd] | None = None,
+    threads: ThreadIndex | None = None,
 ) -> list[dict]:
-    """Build a validation report comparing Odoo entries against Reverb data.
+    """Build a validation report comparing Odoo entries against their live ads.
 
     Each item in the returned list has:
 
@@ -127,11 +252,19 @@ def _build_validation_report(
     - ``changes``:  field updates needed
     - ``warnings``: list of informational strings
     - ``action``:   ``"update"`` | ``"ok"`` | ``"skip"``
+    - ``review_reason``: why a human should look (Guitars Canada and Kijiji only)
     """
     report: list[dict] = []
+    marketplace_ads = marketplace_ads or {}
 
     for entry in entries:
         url = entry.x_url or ""
+        if url in marketplace_ads and _is_marketplace_candidate(entry):
+            report.append(
+                _build_marketplace_item(entry, marketplace_ads[url], threads or ThreadIndex())
+            )
+            continue
+
         item: dict[str, Any] = {
             "entry": entry,
             "reverb": None,
@@ -236,6 +369,24 @@ def _print_validation_report(report: list[dict]) -> int:
     return update_count
 
 
+def _print_needs_review(reports: list[list[dict]]) -> int:
+    """List the ads a human should look at. Returns how many there are."""
+    items = [item for report in reports for item in report if item.get("review_reason")]
+    if not items:
+        return 0
+    _console.print()
+    _console.print(f"  [bold yellow]Needs review — {len(items)} ad(s):[/bold yellow]")
+    for item in items:
+        entry: ListingRecord = item["entry"]
+        _console.print(
+            f"    [dim]{entry.id}[/dim]  {escape(entry.x_name or '')}"
+            f"  [dim]({escape(item['review_reason'])})[/dim]",
+            soft_wrap=True,
+        )
+        _console.print(f"      {escape(entry.x_url or '')}", soft_wrap=True)
+    return len(items)
+
+
 # ---------------------------------------------------------------------------
 # Write to Odoo
 # ---------------------------------------------------------------------------
@@ -317,10 +468,11 @@ async def _collect_model_data(
     model_name: str,
     default_shipping: float,
     include_sold: bool = False,
+    threads: ThreadIndex | None = None,
 ) -> dict[str, Any]:
-    """Fetch Odoo entries and scrape Reverb for a single model.
+    """Fetch Odoo entries and read their live ads for a single model.
 
-    This is the **I/O-heavy** phase.
+    This is the **I/O-heavy** phase. *threads* is looked up when needed if not given.
 
     Returns a dict with keys:
 
@@ -347,10 +499,22 @@ async def _collect_model_data(
 
     reverb_count = sum(1 for e in entries if _is_reverb_url(e.x_url or ""))
     logger.debug("[{}] Scraping {} Reverb URL(s)…", model_name, reverb_count)
-    reverb_data = await _scrape_reverb_urls(entries, default_shipping=default_shipping)
+    marketplace_urls = [e.x_url or "" for e in entries if _is_marketplace_candidate(e)]
+    if threads is None and any(site_for_url(url) == GUITARS_CANADA for url in marketplace_urls):
+        threads = await _fetch_thread_index(conn)
+    reverb_data, marketplace_ads = await asyncio.gather(
+        _scrape_reverb_urls(entries, default_shipping=default_shipping),
+        read_ads(marketplace_urls),
+    )
     logger.debug("[{}] Scraped {} Reverb listing(s)", model_name, len(reverb_data))
 
-    report = _build_validation_report(entries, reverb_data, include_sold=include_sold)
+    report = _build_validation_report(
+        entries,
+        reverb_data,
+        include_sold=include_sold,
+        marketplace_ads=marketplace_ads,
+        threads=threads,
+    )
     update_count = sum(1 for item in report if item["action"] == "update")
 
     return {
@@ -374,7 +538,7 @@ def _validate_single_model(
     auto_yes: bool,
     include_sold: bool = False,
 ) -> int:
-    """Validate one model's guitar entries against Reverb.
+    """Validate one model's guitar entries against their live ads.
 
     Returns the number of records updated (0 in dry-run mode).
     """
@@ -410,6 +574,7 @@ def _validate_single_model(
             _console.print(f"    [dim]⚠[/dim] {name}  [dim]({warn_str})[/dim]")
 
     update_count = _print_validation_report(data["report"])
+    _print_needs_review([data["report"]])
 
     if update_count == 0:
         logger.success("Everything is up to date — nothing to do.")
@@ -466,7 +631,9 @@ def cli(
     wanna: bool,
     workers: int,
 ) -> None:
-    """Validate existing Odoo entries against live Reverb data.
+    """Validate existing Odoo entries against their live ads.
+
+    Checks Reverb listings, plus watched and passed Guitars Canada and Kijiji ads.
 
     MODEL_NAME is the guitar model to validate (e.g. "Frank Brothers Arcane").
     Use --all to validate every model in the database at once.
@@ -487,6 +654,8 @@ def cli(
             logger.warning("No models found — nothing to do.")
             return
 
+        logger.info("Looking up Guitars Canada threads…")
+        threads = asyncio.run(_fetch_thread_index(conn))
         n_workers = min(workers, len(all_model_info))
         logger.info(
             "Validating {} model(s) with {} worker thread(s)…",
@@ -505,7 +674,7 @@ def cli(
             console=_console,
         ) as progress:
             task = progress.add_task(
-                f"[cyan]Scraping Reverb data[/cyan] ({n_workers} workers)…",
+                f"[cyan]Checking live ads[/cyan] ({n_workers} workers)…",
                 total=len(all_model_info),
             )
             with ThreadPoolExecutor(max_workers=n_workers) as pool:
@@ -518,6 +687,7 @@ def cli(
                             model_name=mi["name"],
                             default_shipping=mi["default_shipping"],
                             include_sold=include_sold,
+                            threads=threads,
                         ),
                     ): idx
                     for idx, mi in enumerate(all_model_info)
@@ -619,6 +789,7 @@ def cli(
                 )
         else:
             _console.print("  [green]All records up to date — nothing to update.[/green]")
+        _print_needs_review([data["report"] for data in collected])
         logger.success("All models validated — {} record(s) updated total.", total_updated)
         return
 
