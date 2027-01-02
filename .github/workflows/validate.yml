@@ -6,6 +6,11 @@ on:
     - cron: "0 0 * * *"
   # Allow manual trigger from the Actions tab
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview changes without writing to Odoo
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -13,7 +18,7 @@ permissions:
 
 jobs:
   validate:
-    name: Validate Odoo entries against Reverb
+    name: Validate Odoo entries against live ads
     runs-on: ubuntu-latest
 
     env:
@@ -37,8 +42,11 @@ jobs:
 
       - name: Run validate --all
         id: validate
+        env:
+          # Empty on scheduled runs, which always write.
+          MODE: ${{ inputs.dry_run && '--dry-run' || '--yes' }}
         run: |
-          uv run reverb2odoo validate --all --yes 2>&1 | tee validate-output.txt
+          uv run reverb2odoo validate --all "$MODE" 2>&1 | tee validate-output.txt
           echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Open PR on failure
