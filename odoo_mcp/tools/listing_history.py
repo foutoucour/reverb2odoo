@@ -29,6 +29,7 @@ LISTING_FIELDS: list[str] = [
     "x_shipping",
     "x_currency_id",
     "x_is_available",
+    "x_studio_unavailable_date_1",
     "x_model_id",
 ]
 LISTING_ORDER = "x_published_at desc nulls last, id desc"
@@ -38,7 +39,10 @@ MIN_LISTINGS_FOR_QUARTILES = 4
 GROUP_BY_CHOICES = ("month", "quarter", "none")
 DATE_FORMAT = "%Y-%m-%d"
 
-CLOSING_NOTE = "Prix demandés, pas prix de vente. Date de publication, pas date de retrait."
+CLOSING_NOTE = (
+    "Prix demandés, pas prix de vente. Périodes par date de publication, pas de retrait. "
+    "`Retirée` vide : date de retrait non enregistrée."
+)
 
 _REVERB_ITEM_RE = re.compile(r"/item/(\d+)")
 _REVERB_KEY_PREFIX = "reverb:"
@@ -235,6 +239,7 @@ def _render_row(listing: ListingRecord) -> str:
     cells = [
         str(listing.id),
         _scalar(listing.x_published_at)[:10],
+        _scalar(listing.x_studio_unavailable_date_1),
         f"{price} {_label(listing.x_currency_id)}".strip(),
         _format_price(listing.x_shipping),
         "oui" if listing.x_is_available else "non",
@@ -281,8 +286,9 @@ def _render_page(listings: list[ListingRecord], limit: int, offset: int) -> list
     end = offset + len(page)
     lines = [
         f"## Annonces ({offset + 1}-{end} sur {total})",
-        "| id | Publiée | Prix | Port | Dispo | Statut | Plateforme | Condition | Modèle | URL |",
-        "|---:|---|---:|---:|---|---|---|---|---|---|",
+        "| id | Publiée | Retirée | Prix | Port | Dispo | Statut | Plateforme | Condition "
+        "| Modèle | URL |",
+        "|---:|---|---|---:|---:|---|---|---|---|---|---|",
         *(_render_row(listing) for listing in page),
     ]
     if end < total:

@@ -295,7 +295,7 @@ def listing_history(
     limit: int = 100,
     offset: int = 0,
 ) -> str:
-    """List listings with publication dates and asking-price medians per period.
+    """List listings with publication and unavailable dates, and asking-price medians per period.
 
     Requires at least one of ``model_id``, ``query`` (partial model name) or ``brand``.
     ``is_available`` defaults to False (no longer available); pass null for no filter.
