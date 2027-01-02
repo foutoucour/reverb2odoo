@@ -206,6 +206,8 @@ class ListingRecord(OdooRecord):
     x_currency_id: OdooM2O = None
 
     x_is_available: OdooBool = None
+    # Date the listing was switched to unavailable; empty when it was never recorded.
+    x_studio_unavailable_date_1: OdooStr = None
     x_can_accept_offers: OdooBool = None
     x_is_taxed: OdooBool = None
     x_active: OdooBool = None
