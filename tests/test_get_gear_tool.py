@@ -202,6 +202,25 @@ def test_render_listing_detail_always_shows_availability(
     assert price_line.endswith(expected)
 
 
+@pytest.mark.parametrize(
+    "unavailable_date, expected",
+    [
+        pytest.param(
+            "2027-01-02",
+            "**Condition**: excellent | **Published**: 2025-01-15"
+            " | **Unavailable date**: 2027-01-02",
+            id="date-set",
+        ),
+        pytest.param(False, "**Condition**: excellent | **Published**: 2025-01-15", id="no-date"),
+    ],
+)
+def test_render_listing_detail_unavailable_date(
+    unavailable_date: str | bool, expected: str
+) -> None:
+    listing = _make_listing(x_studio_unavailable_date_1=unavailable_date)
+    assert expected in _render_listing_detail(listing).splitlines()
+
+
 # ---------------------------------------------------------------------------
 # _render_listings_section
 # ---------------------------------------------------------------------------

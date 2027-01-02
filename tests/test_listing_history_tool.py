@@ -327,12 +327,21 @@ def test_renders_title_row_and_closing_note() -> None:
     result = run(FakeConn([_listing(9, x_is_available=True)]), model_id=1289, is_available=None)
     assert result.startswith("# Listing History: H-535 Standard (is_available=None)")
     assert (
-        "| 9 | 2026-08-01 | 1000 CAD | 250 | oui | watching | reverb | excellent "
+        "| 9 | 2026-08-01 |  | 1000 CAD | 250 | oui | watching | reverb | excellent "
         "| H-535 Standard | https://reverb.com/item/9-guitar |"
     ) in result
     assert result.rstrip().endswith(
-        "Prix demandés, pas prix de vente. Date de publication, pas date de retrait."
+        "Prix demandés, pas prix de vente. Périodes par date de publication, pas de retrait. "
+        "`Retirée` vide : date de retrait non enregistrée."
     )
+
+
+def test_shows_date_listing_became_unavailable() -> None:
+    conn = FakeConn([_listing(9, x_studio_unavailable_date_1="2027-01-02")])
+    result = run(conn, model_id=1289)
+    assert "x_studio_unavailable_date_1" in conn.listing_calls[0]["fields"]
+    assert "| id | Publiée | Retirée | Prix |" in result
+    assert "| 9 | 2026-08-01 | 2027-01-02 | 1000 CAD |" in result
 
 
 def test_unavailable_listing_shows_non() -> None:
