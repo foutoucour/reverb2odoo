@@ -1,16 +1,22 @@
 """Tests for validate_model — Odoo→Reverb validation / sanitization."""
 
+from collections import Counter
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
 
+from marketplace_reader import MarketplaceAd
 from models import ListingRecord
 from sync_model import _fetch_all_models
 from validate_model import (
     _apply_validation_updates,
+    _build_marketplace_item,
     _build_validation_report,
     _collect_model_data,
+    _fetch_thread_counts,
+    _is_marketplace_candidate,
     _is_reverb_url,
     _print_validation_report,
     _scrape_reverb_urls,
@@ -845,3 +851,266 @@ class TestApplyValidationUpdatesImages:
         mock_dl.assert_called_once_with("")
         call_args = model.write.call_args[0]
         assert "x_studio_image" not in call_args[1]
+
+
+# ── Guitars Canada and Kijiji ────────────────────────────────────────────
+
+KIJIJI_URL = "https://www.kijiji.ca/v-guitar/ottawa/some-guitar/1740642681"
+THREAD_URL = "https://www.guitarscanada.com/threads/some-guitars.339141/"
+POST_URL = "https://www.guitarscanada.com/posts/1/"
+
+
+def _marketplace_row(**kwargs: Any) -> dict[str, Any]:
+    base = {
+        "id": 200,
+        "x_name": "Some Guitar",
+        "x_url": KIJIJI_URL,
+        "x_status": "watching",
+        "x_is_available": True,
+        "x_active": True,
+        "x_price": 1200.0,
+        "x_currency_id": [3, "CAD"],
+    }
+    return base | kwargs
+
+
+def _marketplace_entry(**kwargs: Any) -> ListingRecord:
+    return ListingRecord.from_odoo(_marketplace_row(**kwargs))
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        pytest.param({}, True, id="watching"),
+        pytest.param({"x_status": "passed"}, True, id="passed"),
+        pytest.param({"x_url": THREAD_URL}, True, id="guitars-canada"),
+        pytest.param({"x_status": "acquired"}, False, id="acquired"),
+        pytest.param({"x_status": "for_sale"}, False, id="for-sale"),
+        pytest.param({"x_status": "sold"}, False, id="sold"),
+        pytest.param({"x_is_available": False}, False, id="already-unavailable"),
+        pytest.param({"x_active": False}, False, id="archived"),
+        pytest.param({"x_url": "https://reverb.com/item/1-g"}, False, id="reverb"),
+        pytest.param({"x_url": "https://other.com/g"}, False, id="unsupported-site"),
+        pytest.param({"x_url": False}, False, id="no-url"),
+    ],
+)
+def test_is_marketplace_candidate(overrides: dict[str, Any], expected: bool):
+    assert _is_marketplace_candidate(_marketplace_entry(**overrides)) is expected
+
+
+class TestBuildMarketplaceItem:
+    """Unit tests for _build_marketplace_item (pure logic, no I/O)."""
+
+    @pytest.mark.parametrize(
+        "is_available, price, changes, action",
+        [
+            pytest.param(True, 1200.0, {}, "ok", id="unchanged"),
+            pytest.param(True, None, {}, "ok", id="available-without-price"),
+            pytest.param(True, 1195.0, {"x_price": 1195.0}, "update", id="small-drop-is-exact"),
+            pytest.param(
+                False,
+                1100.0,
+                {"x_price": 1100.0, "x_is_available": False},
+                "update",
+                id="expired-with-price",
+            ),
+            pytest.param(False, None, {"x_is_available": False}, "update", id="sold-without-price"),
+            pytest.param(True, 600.0, {"x_price": 600.0}, "update", id="exactly-half"),
+        ],
+    )
+    def test_clear_ad_is_applied(
+        self, is_available: bool, price: float | None, changes: dict[str, Any], action: str
+    ):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=is_available, price=price)
+
+        item = _build_marketplace_item(_marketplace_entry(), ad, {})
+
+        assert item["changes"] == changes
+        assert item["action"] == action
+        assert item["review_reason"] is None
+
+    def test_price_change_over_half_needs_review(self):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=True, price=599.0)
+
+        item = _build_marketplace_item(_marketplace_entry(), ad, {})
+
+        assert item["changes"] == {}
+        assert item["action"] == "skip"
+        assert "1,200.00" in item["review_reason"]
+        assert "599.00" in item["review_reason"]
+
+    def test_sold_with_placeholder_price_saves_only_availability(self):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=False, price=1.0)
+
+        item = _build_marketplace_item(_marketplace_entry(), ad, {})
+
+        assert item["changes"] == {"x_is_available": False}
+        assert item["action"] == "update"
+        assert item["review_reason"]
+
+    def test_unclear_ad_changes_nothing(self):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, review_reason="no ad data found")
+
+        item = _build_marketplace_item(_marketplace_entry(), ad, {})
+
+        assert item["changes"] == {}
+        assert item["action"] == "skip"
+        assert item["review_reason"] == "no ad data found"
+
+    def test_price_is_not_written_to_a_listing_in_another_currency(self):
+        entry = _marketplace_entry(x_currency_id=[1, "USD"])
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=True, price=1100.0)
+
+        item = _build_marketplace_item(entry, ad, {})
+
+        assert item["changes"] == {}
+        assert "USD" in item["review_reason"]
+
+    def test_first_price_is_written_when_none_was_saved(self):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=True, price=1100.0)
+
+        item = _build_marketplace_item(_marketplace_entry(x_price=0.0), ad, {})
+
+        assert item["changes"] == {"x_price": 1100.0}
+
+    def test_price_drop_on_passed_listing_keeps_status(self):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=True, price=900.0)
+
+        item = _build_marketplace_item(_marketplace_entry(x_status="passed"), ad, {})
+
+        assert item["changes"] == {"x_price": 900.0}
+
+    @pytest.mark.parametrize(
+        "url, thread_counts",
+        [
+            pytest.param(THREAD_URL, {"thread:339141": 2}, id="same-thread-saved-twice"),
+            pytest.param(
+                POST_URL,
+                {"post:1": 1, "thread:339141": 1},
+                id="post-link-resolving-to-saved-thread",
+            ),
+        ],
+    )
+    def test_shared_thread_is_not_written(self, url: str, thread_counts: dict[str, int]):
+        ad = MarketplaceAd(resolved_url=THREAD_URL, is_available=False, price=1100.0)
+
+        item = _build_marketplace_item(_marketplace_entry(x_url=url), ad, thread_counts)
+
+        assert item["changes"] == {}
+        assert item["action"] == "skip"
+        assert "several listings" in item["review_reason"]
+
+    def test_single_thread_listing_is_written(self):
+        ad = MarketplaceAd(resolved_url=THREAD_URL, is_available=False)
+
+        item = _build_marketplace_item(
+            _marketplace_entry(x_url=THREAD_URL), ad, {"thread:339141": 1}
+        )
+
+        assert item["changes"] == {"x_is_available": False}
+
+
+def test_duplicate_kijiji_listings_are_both_updated():
+    entries = [_marketplace_entry(id=1), _marketplace_entry(id=2)]
+    ads = {KIJIJI_URL: MarketplaceAd(resolved_url=KIJIJI_URL, is_available=False)}
+
+    report = _build_validation_report(entries, {}, marketplace_ads=ads, thread_counts={})
+
+    assert [item["changes"] for item in report] == [{"x_is_available": False}] * 2
+
+
+def test_fetch_thread_counts_includes_archived_listings():
+    conn = MagicMock()
+    listing = conn.get_model.return_value
+    listing.search_read.return_value = [
+        {"id": 1, "x_url": THREAD_URL},
+        {"id": 2, "x_url": f"{THREAD_URL}?nup=3417434#nupNotice"},
+        {"id": 3, "x_url": POST_URL},
+        {"id": 4, "x_url": False},
+    ]
+
+    assert _fetch_thread_counts(conn) == Counter({"thread:339141": 2, "post:1": 1})
+    assert listing.search_read.call_args.kwargs["context"] == {"active_test": False}
+
+
+async def test_collect_model_data_checks_reverb_and_marketplace_listings_together():
+    reverb_url = "https://reverb.com/item/1-g"
+    conn = MagicMock()
+    conn.get_model.return_value.search_read.return_value = [
+        {"id": 1, "x_url": reverb_url, "x_is_available": True},
+        _marketplace_row(id=2),
+        _marketplace_row(id=3, x_status="acquired", x_url=f"{KIJIJI_URL}1"),
+    ]
+    ads = {KIJIJI_URL: MarketplaceAd(resolved_url=KIJIJI_URL, is_available=False)}
+    reverb_data = {reverb_url: {"url": reverb_url, "sale_ended": True}}
+
+    with (
+        patch("validate_model._scrape_reverb_urls", AsyncMock(return_value=reverb_data)),
+        patch("validate_model.read_ads", AsyncMock(return_value=ads)) as read_ads,
+    ):
+        data = await _collect_model_data(
+            conn, model_id=1, model_name="M", default_shipping=250.0, thread_counts={}
+        )
+
+    read_ads.assert_awaited_once_with([KIJIJI_URL])
+    assert [item["action"] for item in data["report"]] == ["update", "update", "skip"]
+    assert data["update_count"] == 2
+
+
+def test_apply_writes_only_price_and_availability_for_marketplace_item():
+    conn = MagicMock()
+    listing = conn.get_model.return_value
+    listing.search_read.return_value = [{"id": 200}]
+    ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=False, price=1100.0)
+
+    _apply_validation_updates(conn, [_build_marketplace_item(_marketplace_entry(), ad, {})])
+
+    listing.write.assert_called_once_with(200, {"x_price": 1100.0, "x_is_available": False})
+
+
+class TestNeedsReviewOutput:
+    """The CLI lists ads a human should look at, even when nothing will be written."""
+
+    def _run(self, args: list[str], ad: MarketplaceAd) -> tuple[Any, MagicMock]:
+        listing = MagicMock()
+        listing.search_read.return_value = [_marketplace_row()]
+        x_models = MagicMock()
+        x_models.search_read.return_value = [
+            {"id": 1, "x_name": "Model", "x_studio_reverb_category_id": False}
+        ]
+        conn = MagicMock()
+        conn.get_model.side_effect = {"x_listing": listing, "x_models": x_models}.__getitem__
+        with patch("validate_model.read_ads", AsyncMock(return_value={KIJIJI_URL: ad})):
+            result = CliRunner().invoke(cli, args, obj={"conn": conn})
+        assert result.exit_code == 0, result.output
+        return result, listing
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            pytest.param(["--all", "--dry-run"], id="all-models-dry-run"),
+            pytest.param(["--all", "--yes"], id="all-models"),
+            pytest.param(["Model", "--dry-run"], id="single-model-dry-run"),
+            pytest.param(["Model", "--yes"], id="single-model"),
+        ],
+    )
+    def test_lists_ads_needing_review(self, args: list[str]):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, review_reason="ad status is PENDING")
+
+        result, listing = self._run(args, ad)
+
+        assert "Needs review" in result.output
+        assert "200" in result.output
+        assert "ad status is PENDING" in result.output
+        assert KIJIJI_URL in result.output
+        listing.write.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "args", [pytest.param(["--all"], id="all-models"), pytest.param(["Model"], id="single")]
+    )
+    def test_prints_nothing_when_no_ad_needs_review(self, args: list[str]):
+        ad = MarketplaceAd(resolved_url=KIJIJI_URL, is_available=True, price=1200.0)
+
+        result, _ = self._run(args, ad)
+
+        assert "Needs review" not in result.output
