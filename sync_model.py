@@ -17,7 +17,6 @@ import asyncio
 import base64
 import json
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 from urllib.parse import urlparse
@@ -38,6 +37,7 @@ from rich.progress import (
 )
 
 from models import ListingRecord
+from odoo_connector import call_with_retry
 from reverb_scraper import ReverbScraper
 
 _console = Console()
@@ -190,6 +190,20 @@ def _find_model(conn, model_name: str) -> dict[str, Any]:
     }
 
 
+def _search_read_with_retry(
+    model: Any, domain: list, fields: list[str], **kwargs: Any
+) -> list[dict[str, Any]]:
+    """``model.search_read``, retried when Odoo's response is not valid JSON.
+
+    Rate limiting is already retried by ``odoo_connector``.  This covers empty or HTML bodies
+    sent with any other status, which are only safe to retry because this is a read.
+    """
+    return call_with_retry(
+        lambda: model.search_read(domain, fields, **kwargs),
+        retry_on=json.JSONDecodeError,
+    )
+
+
 def _fetch_listings(
     conn,
     model_id: int,
@@ -211,8 +225,8 @@ def _fetch_listings(
         ]
     else:
         domain = [("x_model_id", "=", model_id)]
-    rows = listing.search_read(
-        domain, ListingRecord.odoo_fields(), context=INCLUDE_ARCHIVED_CONTEXT
+    rows = _search_read_with_retry(
+        listing, domain, ListingRecord.odoo_fields(), context=INCLUDE_ARCHIVED_CONTEXT
     )
     return [ListingRecord.from_odoo(r) for r in rows]
 
@@ -241,22 +255,7 @@ def _fetch_all_models(conn, *, wanna_only: bool = False) -> list[dict[str, Any]]
     fields = ["x_name", "x_studio_reverb_category_id"]
     domain: list = [("x_studio_wanna", "=", True)] if wanna_only else []
 
-    _MAX_RETRIES = 3
-    for attempt in range(1, _MAX_RETRIES + 1):
-        try:
-            records = models.search_read(domain, fields)
-            break
-        except json.JSONDecodeError:
-            if attempt == _MAX_RETRIES:
-                raise
-            delay = 2**attempt
-            logger.warning(
-                "Odoo returned an empty response (attempt {}/{}), retrying in {}s…",
-                attempt,
-                _MAX_RETRIES,
-                delay,
-            )
-            time.sleep(delay)
+    records = _search_read_with_retry(models, domain, fields)
 
     if not records:
         logger.warning("No models found in Odoo.")
@@ -273,7 +272,7 @@ def _fetch_all_models(conn, *, wanna_only: bool = False) -> list[dict[str, Any]]
     if cat_ids:
         cat_model = conn.get_model("x_reverb_category")
         cat_fields = ["x_studio_slug", "x_studio_shipping_default_price"]
-        cat_records = cat_model.search_read([("id", "in", list(cat_ids))], cat_fields)
+        cat_records = _search_read_with_retry(cat_model, [("id", "in", list(cat_ids))], cat_fields)
         for c in cat_records:
             cat_map[c["id"]] = c
 

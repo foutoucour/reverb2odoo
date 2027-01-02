@@ -295,6 +295,11 @@ that have drifted (price, availability, shipping, etc.). Only updates existing r
 
 Archived listings are validated as well; updates never un-archive them.
 
+Odoo limits how fast it can be called. Rate-limited calls and failed connections are retried with backoff,
+up to 5 attempts.
+If a model still cannot be read, `validate --all` carries on with the others, lists the failed models and their
+errors in the final summary, and exits with status 1. The daily workflow then opens a PR with the log.
+
 ```bash
 uv run reverb2odoo validate "Frank Brothers Arcane"
 uv run reverb2odoo validate --all --include-sold   # also refresh other fields of sold listings

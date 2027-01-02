@@ -1,5 +1,6 @@
 """Tests for odoo_connector helper functions."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -9,9 +10,12 @@ import pytest
 from models import ListingRecord
 from odoo_connector import (
     GUITAR_FIELDS,
+    MAX_RETRY_DELAY_SECONDS,
+    ODOO_MAX_ATTEMPTS,
     ODOO_RPC_TIMEOUT_SECONDS,
     _extract_reverb_item_id,
     _hostname_from_url,
+    call_with_retry,
     find_guitar_by_url,
     find_listing_by_url,
     get_connection,
@@ -67,6 +71,116 @@ def test_get_connection_leaves_global_httpx_post_untouched(monkeypatch):
         get_connection("https://mydb.odoo.com", "db", "login", "secret")
 
     assert httpx.post is original_post
+
+
+# ── rate limiting (HTTP 429) ──────────────────────────────────────────────
+
+_RPC_URL = "https://mydb.odoo.com/jsonrpc"
+
+
+def _rate_limited(headers: dict[str, str] | None = None) -> httpx.Response:
+    """The HTML page Odoo's nginx front end sends when calls come too fast."""
+    return httpx.Response(
+        429,
+        headers=headers,
+        text="<html><title>Rate limit exceeded</title></html>",
+        request=httpx.Request("POST", _RPC_URL),
+    )
+
+
+def _rpc_ok() -> httpx.Response:
+    return httpx.Response(200, json={"result": [7]}, request=httpx.Request("POST", _RPC_URL))
+
+
+@pytest.fixture
+def rpc(monkeypatch):
+    """Route odoolib's RPC calls through the connector, without jitter or real sleeps."""
+    monkeypatch.setattr(odoolib.tools, "httpx", httpx)
+    with patch("odoo_connector.odoolib.get_connection"):
+        get_connection("https://mydb.odoo.com", "db", "login", "secret")
+    with (
+        patch("httpx.post") as post,
+        patch("odoo_connector.time.sleep") as sleep,
+        patch("odoo_connector.random.uniform", return_value=0.0),
+    ):
+        yield post, sleep
+
+
+def test_rate_limited_call_succeeds_after_backing_off(rpc):
+    post, sleep = rpc
+    post.side_effect = [_rate_limited(), _rate_limited(), _rpc_ok()]
+
+    assert odoolib.tools.json_rpc(_RPC_URL, "call", {}) == [7]
+
+    assert [c.args[0] for c in sleep.call_args_list] == [2, 4]
+
+
+def test_rate_limited_call_raises_http_error_once_attempts_are_exhausted(rpc):
+    """The error names the 429 instead of surfacing as a JSONDecodeError."""
+    post, sleep = rpc
+    post.side_effect = lambda *args, **kwargs: _rate_limited()
+
+    with pytest.raises(httpx.HTTPStatusError, match="429"):
+        odoolib.tools.json_rpc(_RPC_URL, "call", {})
+
+    assert post.call_count == ODOO_MAX_ATTEMPTS
+    assert sleep.call_count == ODOO_MAX_ATTEMPTS - 1
+
+
+@pytest.mark.parametrize(
+    "retry_after, expected_delay",
+    [
+        pytest.param("7", 7, id="seconds-are-respected"),
+        pytest.param("9999", MAX_RETRY_DELAY_SECONDS, id="long-wait-is-capped"),
+        pytest.param("Sat, 02 Jan 2027 01:20:30 GMT", 2, id="http-date-falls-back-to-backoff"),
+    ],
+)
+def test_retry_after_header_sets_the_delay(rpc, retry_after: str, expected_delay: float):
+    post, sleep = rpc
+    post.side_effect = [_rate_limited({"Retry-After": retry_after}), _rpc_ok()]
+
+    odoolib.tools.json_rpc(_RPC_URL, "call", {})
+
+    sleep.assert_called_once_with(expected_delay)
+
+
+def test_failed_connection_is_retried(rpc):
+    """The request never left, e.g. because of a DNS hiccup, so resending is safe."""
+    post, _ = rpc
+    post.side_effect = [httpx.ConnectError("nodename nor servname provided"), _rpc_ok()]
+
+    assert odoolib.tools.json_rpc(_RPC_URL, "call", {}) == [7]
+
+
+def test_read_timeout_is_not_resent(rpc):
+    """Odoo may still be running the call, so resending it could duplicate a write."""
+    post, _ = rpc
+    post.side_effect = httpx.ReadTimeout("timed out")
+
+    with pytest.raises(httpx.ReadTimeout):
+        odoolib.tools.json_rpc(_RPC_URL, "call", {})
+
+    assert post.call_count == 1
+
+
+def test_server_error_is_not_resent(rpc):
+    """Odoo may have acted on a 5xx call, so resending it could duplicate a write."""
+    post, _ = rpc
+    post.return_value = httpx.Response(502, text="", request=httpx.Request("POST", _RPC_URL))
+
+    with pytest.raises(json.JSONDecodeError):
+        odoolib.tools.json_rpc(_RPC_URL, "call", {})
+
+    assert post.call_count == 1
+
+
+def test_call_with_retry_does_not_retry_other_exceptions():
+    call = MagicMock(side_effect=ValueError("boom"))
+
+    with pytest.raises(ValueError, match="boom"):
+        call_with_retry(call, retry_on=KeyError)
+
+    assert call.call_count == 1
 
 
 # ── _extract_reverb_item_id ───────────────────────────────────────────────

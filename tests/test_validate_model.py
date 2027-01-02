@@ -91,6 +91,77 @@ class TestValidateCli:
         assert result.exit_code != 0
 
 
+class TestValidateAllFailedModels:
+    """``--all`` must report models whose data could not be collected."""
+
+    _MODELS = [
+        {"id": 1, "name": "Good Model", "category_slug": None, "default_shipping": 250.0},
+        {"id": 2, "name": "Lost Model", "category_slug": None, "default_shipping": 250.0},
+    ]
+
+    def _run(self, failing_ids: set[int], *args: str):
+        """Run ``validate --all`` with one outdated listing per readable model."""
+
+        async def collect(conn, *, model_id, model_name, default_shipping, **kwargs):
+            if model_id in failing_ids:
+                raise ValueError("Expecting [value]\nFor more information see docs")
+            entry = ListingRecord(id=model_id * 10, x_name=f"{model_name} ad")
+            item = {
+                "entry": entry,
+                "reverb": {},
+                "changes": {"x_is_available": False},
+                "warnings": [],
+                "action": "update",
+            }
+            return {
+                "model_id": model_id,
+                "model_name": model_name,
+                "default_shipping": default_shipping,
+                "entries": [entry],
+                "reverb_data": {},
+                "report": [item],
+                "update_count": 1,
+            }
+
+        conn = MagicMock()
+        conn.get_model.return_value.search_read.return_value = []
+        with (
+            patch("validate_model._fetch_all_models", return_value=self._MODELS),
+            patch("validate_model._collect_model_data", side_effect=collect),
+        ):
+            result = CliRunner().invoke(cli, ["--all", *args], obj={"conn": conn})
+        return result, conn
+
+    def test_summary_lists_failed_models_with_their_error(self, capsys):
+        result, _ = self._run({2}, "--dry-run")
+
+        summary = (result.output + capsys.readouterr().out).split("Final Summary")[1]
+        assert "1 model(s) could not be checked" in summary
+        assert "Lost Model" in summary
+        assert "ValueError: Expecting [value]" in summary
+        assert "Good Model" not in summary
+        assert "All records up to date" not in summary
+        assert "For more information" not in summary
+
+    def test_failed_model_is_not_reported_as_ok(self, capsys):
+        result, _ = self._run({2}, "--dry-run")
+
+        output = result.output + capsys.readouterr().out
+        assert not [line for line in output.splitlines() if "Lost Model" in line and "✓" in line]
+
+    def test_exits_non_zero_after_updating_the_other_models(self):
+        result, conn = self._run({2}, "--yes")
+
+        assert result.exit_code == 1
+        conn.get_model.return_value.write.assert_called_once_with(10, {"x_is_available": False})
+
+    def test_exits_zero_when_every_model_was_checked(self, capsys):
+        result, _ = self._run(set(), "--dry-run")
+
+        assert result.exit_code == 0
+        assert "could not be checked" not in result.output + capsys.readouterr().out
+
+
 # ── _build_validation_report ─────────────────────────────────────────────
 
 
