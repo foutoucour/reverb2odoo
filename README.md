@@ -314,10 +314,10 @@ listings that are `watching` or `passed`, still marked available, and not archiv
 Ads under **Needs review** are listed at the end of the run with a reason and a link. These cases also land there:
 
 - The price changed by more than 50%. Availability is still updated.
-- Several listings share one Guitars Canada thread. None of them are changed.
+- Several listings share one Guitars Canada thread, or that could not be checked. None of them are changed.
 - The page could not be loaded or read.
 
-Requests to each site are spaced two seconds apart. Once an ad is marked unavailable it is not checked again.
+Requests to each site are spaced two seconds apart, and each saved Guitars Canada `/posts/` link needs an extra one. Once an ad is marked unavailable it is not checked again.
 
 ### `set-default-currency` — Set CAD as the default currency on a model
 

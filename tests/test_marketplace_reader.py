@@ -3,7 +3,9 @@
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -13,8 +15,8 @@ from marketplace_reader import (
     parse_guitars_canada,
     parse_kijiji,
     read_ads,
+    resolve_thread_keys,
     site_for_url,
-    thread_key,
 )
 
 AD_ID = "1745612328"
@@ -219,24 +221,17 @@ def test_site_for_url(url: str, expected: str | None):
 
 
 @pytest.mark.parametrize(
-    "url, expected",
+    "path",
     [
-        pytest.param(
-            "https://www.guitarscanada.com/threads/some-guitars.339141/?nup=3417434#nupNotice",
-            "thread:339141",
-            id="thread-with-query",
-        ),
-        pytest.param(
-            "https://www.guitarscanada.com/threads/renamed.339141/",
-            "thread:339141",
-            id="renamed-thread",
-        ),
-        pytest.param("https://www.guitarscanada.com/posts/3503363/", "post:3503363", id="post"),
-        pytest.param(KIJIJI_URL, None, id="kijiji"),
+        pytest.param("some-guitars.339141/?nup=3417434#nupNotice", id="with-query"),
+        pytest.param("renamed.339141/", id="renamed"),
+        pytest.param("339141/", id="without-title"),
     ],
 )
-def test_thread_key(url: str, expected: str | None):
-    assert thread_key(url) == expected
+async def test_resolve_thread_keys_ignores_title_and_query(path: str):
+    url = f"https://www.guitarscanada.com/threads/{path}"
+
+    assert await resolve_thread_keys([url]) == {url: "thread:339141"}
 
 
 # ── read_ads ─────────────────────────────────────────────────────────────
@@ -361,3 +356,85 @@ def test_parse_kijiji_ignores_price_of_unexpected_shape():
 
     assert ad.is_available is False
     assert ad.price is None
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        pytest.param(
+            '<script id="__NEXT_DATA__">' + "[" * 200_000 + "</script>", id="deeply-nested-data"
+        ),
+        pytest.param(
+            kijiji_page({AD_ID: kijiji_ad("ACTIVE", cad_cents(10**400))}), id="huge-price"
+        ),
+    ],
+)
+async def test_read_ads_reports_unexpected_parsing_error_for_review(html: str):
+    ads = await _read(lambda _: httpx.Response(200, text=html), [KIJIJI_URL])
+
+    assert ads[KIJIJI_URL].is_available is None
+    assert ads[KIJIJI_URL].review_reason
+
+
+async def test_read_ads_default_client_follows_post_links(monkeypatch: pytest.MonkeyPatch):
+    post_url = "https://www.guitarscanada.com/posts/1/"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/posts/1/":
+            return httpx.Response(301, headers={"Location": GC_URL})
+        return httpx.Response(200, text=gc_page("Sold"))
+
+    client_class = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("marketplace_reader.httpx.AsyncClient", client_class)
+
+    ads = await read_ads([post_url], pacer=SitePacer(0))
+
+    assert ads[post_url].is_available is False
+    assert ads[post_url].resolved_url == GC_URL
+
+
+async def test_read_ads_waits_for_its_slot(monkeypatch: pytest.MonkeyPatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr("marketplace_reader.asyncio.sleep", sleep)
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=gc_page("For Sale")))
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        await read_ads([GC_URL, f"{GC_URL}?page=2"], client=client, pacer=SitePacer(10))
+
+    waits = sorted(call.args[0] for call in sleep.await_args_list)
+    assert waits == pytest.approx([0, 10], abs=1)
+
+
+# ── resolve_thread_keys ──────────────────────────────────────────────────
+
+
+async def test_resolve_thread_keys_follows_only_post_links():
+    requested: list[str] = []
+    posts = {"/posts/1/": 301, "/posts/2/": 404}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(f"{request.method} {request.url.path}")
+        return httpx.Response(posts[request.url.path], headers={"Location": GC_URL})
+
+    base = "https://www.guitarscanada.com"
+    conversation = f"{base}/conversations/x.279804/"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        keys = await resolve_thread_keys(
+            [GC_URL, f"{base}/posts/1/", f"{base}/posts/2/", conversation, KIJIJI_URL],
+            client=client,
+            pacer=SitePacer(0),
+        )
+
+    assert keys == {
+        GC_URL: "thread:352075",
+        f"{base}/posts/1/": "thread:352075",
+        f"{base}/posts/2/": None,
+        conversation: None,
+    }
+    assert sorted(requested) == ["HEAD /posts/1/", "HEAD /posts/2/"]
+
+
+async def test_resolve_thread_keys_survives_network_errors():
+    url = "https://www.guitarscanada.com/posts/1/"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_timeout)) as client:
+        assert await resolve_thread_keys([url], client=client, pacer=SitePacer(0)) == {url: None}

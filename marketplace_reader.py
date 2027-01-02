@@ -18,7 +18,7 @@ import re
 import threading
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 from loguru import logger
@@ -52,7 +52,7 @@ _LISTING_LABEL_RE = re.compile(
 _JSON_LD_RE = re.compile(r"<script[^>]*application/ld\+json[^>]*>(.*?)</script>", re.DOTALL)
 _NEXT_DATA_RE = re.compile(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.DOTALL)
 _THREAD_RE = re.compile(r"^/threads/(?:[^/]*\.)?(\d+)(?:/|$)")
-_POST_RE = re.compile(r"^/posts/(\d+)(?:/|$)")
+_POST_RE = re.compile(r"^/posts/\d+(?:/|$)")
 _KIJIJI_AD_ID_RE = re.compile(r"/(\d+)/?$")
 
 
@@ -108,16 +108,16 @@ def site_for_url(url: str) -> str | None:
     return _SITE_BY_HOST.get(parts.hostname or "")
 
 
-def thread_key(url: str) -> str | None:
-    """Identify the Guitars Canada thread or post behind *url*, ignoring title and query."""
+def _thread_key(url: str) -> str | None:
+    """Identify the Guitars Canada thread in *url*, ignoring its title and query."""
     if site_for_url(url) != GUITARS_CANADA:
         return None
-    path = urlsplit(url).path
-    if match := _THREAD_RE.match(path):
-        return f"thread:{match[1]}"
-    if match := _POST_RE.match(path):
-        return f"post:{match[1]}"
-    return None
+    match = _THREAD_RE.match(urlsplit(url).path)
+    return f"thread:{match[1]}" if match else None
+
+
+def _is_post(url: str) -> bool:
+    return _POST_RE.match(urlsplit(url).path) is not None
 
 
 def _kijiji_ad_id(url: str) -> str | None:
@@ -221,6 +221,46 @@ def parse_kijiji(html: str, resolved_url: str, ad_id: str) -> MarketplaceAd:
 # ---------------------------------------------------------------------------
 
 
+def _new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(follow_redirects=True, timeout=_REQUEST_TIMEOUT_SECONDS)
+
+
+async def _resolve_post(url: str, client: httpx.AsyncClient, pacer: SitePacer) -> str | None:
+    """Return the thread a ``/posts/`` link redirects to, without downloading the thread."""
+    await asyncio.sleep(pacer.reserve(GUITARS_CANADA))
+    try:
+        response = await client.head(url, follow_redirects=False)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        logger.warning("Could not resolve {}: {}", url, type(e).__name__)
+        return None
+    if not response.has_redirect_location:
+        logger.warning("Could not resolve {}: HTTP {}", url, response.status_code)
+        return None
+    return _thread_key(urljoin(url, response.headers["Location"]))
+
+
+async def resolve_thread_keys(
+    urls: list[str],
+    *,
+    client: httpx.AsyncClient | None = None,
+    pacer: SitePacer = DEFAULT_PACER,
+) -> dict[str, str | None]:
+    """Map each Guitars Canada URL to its thread, or ``None`` if that cannot be told.
+
+    ``/posts/`` links do not name their thread, so each one costs a small request.
+    """
+    keys = {url: _thread_key(url) for url in urls if site_for_url(url) == GUITARS_CANADA}
+    posts = [url for url, key in keys.items() if key is None and _is_post(url)]
+    if not posts:
+        return keys
+    if client is None:
+        async with _new_client() as own_client:
+            return await resolve_thread_keys(urls, client=own_client, pacer=pacer)
+
+    resolved = await asyncio.gather(*[_resolve_post(url, client, pacer) for url in posts])
+    return keys | dict(zip(posts, resolved, strict=True))
+
+
 async def _read_ad(
     url: str, site: str, client: httpx.AsyncClient, pacer: SitePacer
 ) -> MarketplaceAd:
@@ -243,9 +283,15 @@ async def _read_ad(
         reason = f"page returned HTTP {response.status_code}"
         return MarketplaceAd(resolved_url=resolved_url, review_reason=reason)
 
-    if ad_id is not None:
-        return parse_kijiji(response.text, resolved_url, ad_id)
-    return parse_guitars_canada(response.text, resolved_url)
+    try:
+        if ad_id is not None:
+            return parse_kijiji(response.text, resolved_url, ad_id)
+        return parse_guitars_canada(response.text, resolved_url)
+    # Catch all: pages are arbitrary input, and one bad ad must not lose its model's other results.
+    except Exception as e:
+        logger.exception("Could not parse {}", url)
+        reason = f"could not read the page ({type(e).__name__})"
+        return MarketplaceAd(resolved_url=resolved_url, review_reason=reason)
 
 
 async def read_ads(
@@ -259,9 +305,7 @@ async def read_ads(
     if not sites:
         return {}
     if client is None:
-        async with httpx.AsyncClient(
-            follow_redirects=True, timeout=_REQUEST_TIMEOUT_SECONDS
-        ) as own_client:
+        async with _new_client() as own_client:
             return await read_ads(urls, client=own_client, pacer=pacer)
 
     ads = await asyncio.gather(*[_read_ad(url, site, client, pacer) for url, site in sites.items()])

@@ -17,13 +17,17 @@ Use ``--all`` to validate every model in the database at once.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any
 
 import click
+import httpx
 from loguru import logger
 from rich import box
 from rich.console import Console
@@ -37,7 +41,13 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 
-from marketplace_reader import MarketplaceAd, read_ads, site_for_url, thread_key
+from marketplace_reader import (
+    GUITARS_CANADA,
+    MarketplaceAd,
+    read_ads,
+    resolve_thread_keys,
+    site_for_url,
+)
 from models import ListingRecord
 from reverb_scraper import ReverbScraper
 from sync_model import (
@@ -93,15 +103,49 @@ def _is_marketplace_candidate(entry: ListingRecord) -> bool:
     )
 
 
-def _fetch_thread_counts(conn) -> Counter[str]:
-    """Count how many listings point at each Guitars Canada thread, archived ones included.
+@dataclass(frozen=True)
+class ThreadIndex:
+    """Which saved listings share a Guitars Canada thread.
 
     One thread can sell several guitars, and its single label and price cannot describe them all.
+    An empty index knows nothing, so it reports a problem for every Guitars Canada URL.
     """
-    rows = conn.get_model("x_listing").search_read(
-        [("x_url", "ilike", "guitarscanada.com")], ["x_url"], context=INCLUDE_ARCHIVED_CONTEXT
-    )
-    return Counter(key for row in rows if (key := thread_key(row["x_url"] or "")))
+
+    key_by_url: Mapping[str, str | None] = dataclass_field(default_factory=dict)
+    listing_counts: Mapping[str, int] = dataclass_field(default_factory=dict)
+
+    @classmethod
+    def build(cls, listing_urls: list[str], key_by_url: Mapping[str, str | None]) -> ThreadIndex:
+        """Index *listing_urls*, one entry per listing, by their resolved threads."""
+        counts = Counter(key for url in listing_urls if (key := key_by_url.get(url)))
+        return cls(key_by_url=key_by_url, listing_counts=counts)
+
+    def problem(self, url: str) -> str | None:
+        """Explain why the ad at *url* may not describe one listing, or return ``None``."""
+        if site_for_url(url) != GUITARS_CANADA:
+            return None
+        key = self.key_by_url.get(url)
+        if key is None:
+            return "could not check whether other listings share this thread"
+        if self.listing_counts.get(key, 0) > 1:
+            return "several listings share this thread"
+        return None
+
+
+async def _fetch_thread_index(conn) -> ThreadIndex:
+    """Index the threads of every saved Guitars Canada listing, archived ones included.
+
+    If Odoo does not answer, Guitars Canada ads go to review and the Reverb checks carry on.
+    """
+    try:
+        rows = conn.get_model("x_listing").search_read(
+            [("x_url", "ilike", "guitarscanada.com")], ["x_url"], context=INCLUDE_ARCHIVED_CONTEXT
+        )
+    except (json.JSONDecodeError, httpx.HTTPError) as e:
+        logger.warning("Could not load Guitars Canada threads: {}", type(e).__name__)
+        return ThreadIndex()
+    urls = [row["x_url"] for row in rows]
+    return ThreadIndex.build(urls, await resolve_thread_keys(urls))
 
 
 # ---------------------------------------------------------------------------
@@ -150,16 +194,6 @@ async def _scrape_reverb_urls(
 # ---------------------------------------------------------------------------
 
 
-def _is_shared_thread(url: str, resolved_url: str, thread_counts: Mapping[str, int]) -> bool:
-    """Return *True* if another listing points at the same Guitars Canada thread."""
-    own_key = thread_key(url)
-    resolved_key = thread_key(resolved_url)
-    if own_key and thread_counts.get(own_key, 0) > 1:
-        return True
-    # A /posts/ link redirects to its thread, which may be saved under its own link.
-    return resolved_key is not None and resolved_key != own_key and resolved_key in thread_counts
-
-
 def _marketplace_price_problem(entry: ListingRecord, price: float) -> str | None:
     """Explain why *price* should not be written to *entry*, or return ``None``."""
     currency = entry.x_currency_id[1] if entry.x_currency_id else "no currency"
@@ -172,7 +206,7 @@ def _marketplace_price_problem(entry: ListingRecord, price: float) -> str | None
 
 
 def _build_marketplace_item(
-    entry: ListingRecord, ad: MarketplaceAd, thread_counts: Mapping[str, int]
+    entry: ListingRecord, ad: MarketplaceAd, threads: ThreadIndex
 ) -> dict[str, Any]:
     """Build the report item for one Guitars Canada or Kijiji listing.
 
@@ -180,9 +214,7 @@ def _build_marketplace_item(
     Reverb's they are not converted, so there is no currency noise to round away.
     """
     changes: dict[str, Any] = {}
-    review_reason = ad.review_reason
-    if _is_shared_thread(entry.x_url or "", ad.resolved_url, thread_counts):
-        review_reason = "several listings share this thread"
+    review_reason = ad.review_reason or threads.problem(entry.x_url or "")
 
     if review_reason is None:
         if ad.price is not None and ad.price != entry.x_price:
@@ -209,7 +241,7 @@ def _build_validation_report(
     *,
     include_sold: bool = False,
     marketplace_ads: dict[str, MarketplaceAd] | None = None,
-    thread_counts: Mapping[str, int] | None = None,
+    threads: ThreadIndex | None = None,
 ) -> list[dict]:
     """Build a validation report comparing Odoo entries against their live ads.
 
@@ -228,7 +260,9 @@ def _build_validation_report(
     for entry in entries:
         url = entry.x_url or ""
         if url in marketplace_ads and _is_marketplace_candidate(entry):
-            report.append(_build_marketplace_item(entry, marketplace_ads[url], thread_counts or {}))
+            report.append(
+                _build_marketplace_item(entry, marketplace_ads[url], threads or ThreadIndex())
+            )
             continue
 
         item: dict[str, Any] = {
@@ -434,11 +468,11 @@ async def _collect_model_data(
     model_name: str,
     default_shipping: float,
     include_sold: bool = False,
-    thread_counts: Mapping[str, int] | None = None,
+    threads: ThreadIndex | None = None,
 ) -> dict[str, Any]:
     """Fetch Odoo entries and read their live ads for a single model.
 
-    This is the **I/O-heavy** phase.
+    This is the **I/O-heavy** phase. *threads* is looked up when needed if not given.
 
     Returns a dict with keys:
 
@@ -466,6 +500,8 @@ async def _collect_model_data(
     reverb_count = sum(1 for e in entries if _is_reverb_url(e.x_url or ""))
     logger.debug("[{}] Scraping {} Reverb URL(s)…", model_name, reverb_count)
     marketplace_urls = [e.x_url or "" for e in entries if _is_marketplace_candidate(e)]
+    if threads is None and any(site_for_url(url) == GUITARS_CANADA for url in marketplace_urls):
+        threads = await _fetch_thread_index(conn)
     reverb_data, marketplace_ads = await asyncio.gather(
         _scrape_reverb_urls(entries, default_shipping=default_shipping),
         read_ads(marketplace_urls),
@@ -477,7 +513,7 @@ async def _collect_model_data(
         reverb_data,
         include_sold=include_sold,
         marketplace_ads=marketplace_ads,
-        thread_counts=thread_counts,
+        threads=threads,
     )
     update_count = sum(1 for item in report if item["action"] == "update")
 
@@ -516,7 +552,6 @@ def _validate_single_model(
             model_name=model_name,
             default_shipping=default_shipping,
             include_sold=include_sold,
-            thread_counts=_fetch_thread_counts(conn),
         )
     )
 
@@ -619,7 +654,8 @@ def cli(
             logger.warning("No models found — nothing to do.")
             return
 
-        thread_counts = _fetch_thread_counts(conn)
+        logger.info("Looking up Guitars Canada threads…")
+        threads = asyncio.run(_fetch_thread_index(conn))
         n_workers = min(workers, len(all_model_info))
         logger.info(
             "Validating {} model(s) with {} worker thread(s)…",
@@ -651,7 +687,7 @@ def cli(
                             model_name=mi["name"],
                             default_shipping=mi["default_shipping"],
                             include_sold=include_sold,
-                            thread_counts=thread_counts,
+                            threads=threads,
                         ),
                     ): idx
                     for idx, mi in enumerate(all_model_info)
