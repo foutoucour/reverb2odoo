@@ -20,6 +20,7 @@ from sync_model import (
     _fetch_listings,
     _find_entries_without_image,
     _find_model,
+    _html_text,
     _is_brand_new,
     _loggable_changes,
     _preview_value,
@@ -541,6 +542,98 @@ class TestComputeChanges:
         changes = _compute_changes(ListingRecord.from_odoo(entry), reverb)
         assert "x_studio_notes" not in changes
 
+    @pytest.mark.parametrize(
+        "stored, description",
+        [
+            pytest.param(
+                "<p>Played in Heritage H-530.&nbsp;</p>\n<p>Lightweight</p>",
+                "\n \n<p>Played in Heritage H-530.&nbsp;</p>\n<p>Lightweight</p>",
+                id="leading-whitespace-dropped-listing-4472",
+            ),
+            pytest.param(
+                "<p>Guitar Of The Week #33  <br>  Original tags!  <br> </p>",
+                " Guitar Of The Week #33  <br>  Original tags!  <br> ",
+                id="bare-text-wrapped-in-paragraph-listing-21",
+            ),
+            pytest.param(
+                "<p>expect in this hot mod!</p><p><strong>Specs:</strong></p>",
+                "expect in this hot mod!<p><strong>Specs:</strong></p>",
+                id="only-leading-text-wrapped-listing-461",
+            ),
+            pytest.param(
+                "<ul><li>Nut:Bone</li><li>Fingerboard:Ebony</li></ul>",
+                "<ul><li>Nut:Bone<li>Fingerboard:Ebony</li></li></ul>",
+                id="list-items-rebalanced",
+            ),
+            pytest.param(
+                "<p><span>Semi-hollow body</span></p>",
+                "<p>Semi-hollow body</p>",
+                id="span-added",
+            ),
+            pytest.param(
+                "<p>Duty &amp; tariff free</p>", "Duty & tariff free", id="escaped-entity"
+            ),
+            pytest.param(None, "<p> <br></p>", id="description-without-any-text"),
+        ],
+    )
+    def test_equivalent_markup_does_not_update_notes(self, stored: str | None, description: str):
+        entry = ListingRecord(id=1, x_studio_notes=stored)
+        assert "x_studio_notes" not in _compute_changes(entry, {"description": description})
+
+    @pytest.mark.parametrize(
+        "stored, description",
+        [
+            pytest.param(
+                "<p>Strings D'Addario NYXL1149 Body Length 17\"</p>",
+                'Strings 10-46 Body Length 17"',
+                id="strings-changed-listing-2540",
+            ),
+            pytest.param(
+                "<ul><li><b>Weight</b>: 2,29 kg</li><li><b>Travels In</b>: Case</li></ul>",
+                "<ul><li><b>Travels In</b>: Case</li></ul>",
+                id="weight-removed-listing-4189",
+            ),
+            pytest.param(
+                "<p>SKU: I758170-N-4-WHXX</p>",
+                "<p>SKU: I758170-N-4-WHXA</p>",
+                id="single-character-sku-listing-4687",
+            ),
+            pytest.param(
+                "<p>Overdrive PedalDelay Pedal.</p>",
+                "Delay PedalOverdrive Pedal.",
+                id="text-reordered-listing-9944",
+            ),
+            pytest.param("<p>Iced<br>Tea</p>", "<p>IcedTea</p>", id="words-joined"),
+            pytest.param("<p>existing notes</p>", "<p>Existing notes</p>", id="case-changed"),
+        ],
+    )
+    def test_genuine_text_edit_updates_notes_with_raw_description(
+        self, stored: str, description: str
+    ):
+        entry = ListingRecord(id=1, x_studio_notes=stored)
+        changes = _compute_changes(entry, {"description": description})
+        assert changes["x_studio_notes"] == description
+
+
+# ── _html_text ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "html, expected",
+    [
+        pytest.param("", "", id="empty"),
+        pytest.param("plain text", "plain text", id="plain-text"),
+        pytest.param("<p>one</p><p>two</p>", "one two", id="tags-separate-words"),
+        pytest.param(" a \n\n b&nbsp;&nbsp;c ", "a b c", id="whitespace-collapsed"),
+        pytest.param("Duty &amp; free", "Duty & free", id="entities-decoded"),
+        pytest.param("bare & ampersand", "bare & ampersand", id="bare-ampersand-kept"),
+        pytest.param("action < 2mm", "action < 2mm", id="less-than-sign-kept"),
+        pytest.param("ends with R&D", "ends with R&D", id="trailing-text-flushed"),
+    ],
+)
+def test_html_text(html: str, expected: str):
+    assert _html_text(html) == expected
+
 
 # ── _reverb_to_listing_vals ───────────────────────────────────────────────
 
@@ -693,6 +786,14 @@ class TestBuildReport:
         assert len(report) == 1
         assert report[0]["action"] == "create"
         assert report[0]["create_vals"]["x_model_id"] == 42
+
+    def test_notes_wrapped_by_odoo_sanitizer_need_no_update(self):
+        odoo_entries = [self._make_odoo(x_studio_notes="<p>Great guitar</p>")]
+        reverb_results = [self._make_reverb(description=" Great guitar")]
+
+        report = _build_report(reverb_results, odoo_entries, model_id=42)
+
+        assert [item["action"] for item in report] == ["ok"]
 
     def test_brand_new_listing_skipped(self):
         reverb_results = [
