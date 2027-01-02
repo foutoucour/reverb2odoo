@@ -128,6 +128,7 @@
     "x_studio_computed_taxes",
     "x_studio_image",
     "x_studio_is_candidate",
+    "x_studio_is_forced_candidate",
     "x_studio_listing_score",
     "x_studio_listing_tax_rate",
     "x_studio_model_id_too_expensive",
@@ -140,6 +141,7 @@
     "x_studio_related_field_8t_1jldpnrlc",
     "x_studio_sequence",
     "x_studio_taxed_price",
+    "x_studio_unavailable_date_1",
     "x_url"
   ],
   "x_models": [
@@ -291,6 +293,7 @@
     "write_date",
     "write_uid",
     "x_active",
+    "x_color",
     "x_name",
     "x_studio_compute",
     "x_studio_currency_id",
@@ -298,9 +301,13 @@
     "x_studio_gear_id",
     "x_studio_image",
     "x_studio_kit_part_ids",
+    "x_studio_kit_provider_id",
     "x_studio_notes",
+    "x_studio_ordered",
     "x_studio_price",
-    "x_studio_status"
+    "x_studio_received",
+    "x_studio_status",
+    "x_studio_wanted"
   ],
   "x_kit_part": [
     "activity_date_deadline",
@@ -340,6 +347,7 @@
     "x_studio_quantity",
     "x_studio_related_field_37j_1jr48sq2i",
     "x_studio_related_field_7tt_1jr48ud9p",
+    "x_studio_related_field_kb_1jscltcra",
     "x_studio_status",
     "x_studio_total_price",
     "x_studio_x_studio_listing_id_x_currency_id"

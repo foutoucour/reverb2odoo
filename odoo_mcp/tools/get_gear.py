@@ -76,6 +76,7 @@ def _render_listing_detail(listing: ListingRecord) -> str:
     condition = _scalar(listing.x_condition)
     status = _scalar(listing.x_status)
     published_at = _scalar(listing.x_published_at)
+    unavailable_date = _scalar(listing.x_studio_unavailable_date_1)
     listing_score = _scalar(listing.x_studio_listing_score)
     price_score = _scalar(listing.x_studio_price_score)
     notes = _scalar(listing.x_studio_notes)
@@ -87,10 +88,14 @@ def _render_listing_detail(listing: ListingRecord) -> str:
         availability_flags.append("taxed")
     flags_str = ", ".join(availability_flags)
 
+    dates = f"**Published**: {published_at}"
+    if unavailable_date:
+        dates += f" | **Unavailable date**: {unavailable_date}"
+
     lines: list[str] = [
         f"### Listing id={listing.id} [{status}] on {platform}",
         f"**Price**: {price} {currency} + shipping {shipping} | {flags_str}",
-        f"**Condition**: {condition} | **Published**: {published_at}",
+        f"**Condition**: {condition} | {dates}",
         f"**Candidate**: {_yes_no(listing.x_studio_is_candidate)}"
         f" | **Model wanna**: {_yes_no(listing.x_studio_model_id_wanna)}"
         f" | **Model too expensive**: {_yes_no(listing.x_studio_model_id_too_expensive)}",

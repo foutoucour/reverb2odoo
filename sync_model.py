@@ -18,6 +18,7 @@ import base64
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
 
@@ -357,6 +358,31 @@ def _search_reverb(
 # ---------------------------------------------------------------------------
 
 
+class _TextExtractor(HTMLParser):
+    """Collect the text of an HTML fragment, with a space in place of each tag."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        self.parts.append(" ")
+
+
+def _html_text(html: str) -> str:
+    """Return the visible text of *html* with whitespace collapsed."""
+    extractor = _TextExtractor()
+    extractor.feed(html)
+    extractor.close()
+    return " ".join("".join(extractor.parts).split())
+
+
 def _compute_changes(entry: ListingRecord, reverb: dict) -> dict[str, Any]:
     """Compare a single Odoo x_listing entry against scraped Reverb data.
 
@@ -399,10 +425,12 @@ def _compute_changes(entry: ListingRecord, reverb: dict) -> dict[str, Any]:
     if published_at and not entry.x_published_at:
         changes["x_published_at"] = published_at + " 00:00:00"
 
-    # Notes (description from Reverb)
+    # Notes (description from Reverb) — compare text only: x_studio_notes is a
+    # sanitized HTML field, so Odoo stores different markup than it was sent
+    # (wraps bare text in <p>, trims, rebalances tags).
     description = reverb.get("description", "")
-    existing_notes = entry.x_studio_notes or ""
-    if description and description != existing_notes:
+    description_text = _html_text(description or "")
+    if description_text and description_text != _html_text(entry.x_studio_notes or ""):
         changes["x_studio_notes"] = description
 
     # Availability

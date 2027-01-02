@@ -74,8 +74,8 @@ Fetch a single item by URI without invoking a tool:
 | `search_models` | `query`, `sort_by` (`weighted_score`/`p50`/`name`), `limit` (default 20) | Model cards sorted by the chosen key |
 | `get_model` | `name_or_id` | Full model spec with all linked gear and listings |
 | `get_gear` | `gear_id` | Single gear detail with scores, notes, and listing history (plus reverse-link to its source kit if any) |
-| `get_listing` | `listing_id` | Single listing detail (archived included): model/gear links, price, availability, scores, candidate and model wanna/too_expensive flags |
-| `listing_history` | `model_id`, `query`, `brand` (at least one required), `is_available` (default `False`; `null` = no filter), `platform`, `published_after` (inclusive), `published_before` (exclusive), `group_by` (`month`/`quarter`/`none`), `exclude_own` (default `True`), `include_archived` (default `False`), `limit` (default 100, max 500), `offset` | Asking-price count, p25, median and p75 per publication period, plus a paged table of deduplicated listings. Flags non-Reverb listings marked unavailable, because `validate` never checks them |
+| `get_listing` | `listing_id` | Single listing detail (archived included): model/gear links, price, availability, unavailable date (when recorded), scores, candidate and model wanna/too_expensive flags |
+| `listing_history` | `model_id`, `query`, `brand` (at least one required), `is_available` (default `False`; `null` = no filter), `platform`, `published_after` (inclusive), `published_before` (exclusive), `group_by` (`month`/`quarter`/`none`), `exclude_own` (default `True`), `include_archived` (default `False`), `limit` (default 100, max 500), `offset` | Asking-price count, p25, median and p75 per publication period, plus a paged table of deduplicated listings with their publication and unavailable (`Retirée`) dates. Flags non-Reverb listings marked unavailable, because `validate` never checks them |
 | `price_index` | `model_type` (default `Guitar`; empty = all types), `brand`, `query`, `model_id`, `is_available` (default `null` = no filter), `published_after` (inclusive, default `2025-01-01`), `published_before` (exclusive), `group_by` (`month`/`quarter`), `min_listings` (default 8, min 2), `max_lag_days`, `exclude_own` (default `True`), `include_archived` (default `False`) | Asking-price index per period at constant model mix: each listing is compared to its own model's median (100). `max_lag_days` drops listings entered in Odoo long after publication, but entry dates only start in April 2026 (bulk import), so it empties earlier periods. Calls with different dates or filters are not comparable point by point |
 | `get_kit` | `kit_id` | Single kit build with parts grouped by supplier, status badges, and a grand total |
 | `get_brand` | `name` | Brand card with description and linked x_models |
@@ -286,7 +286,7 @@ uv run reverb2odoo sync "Frank Brothers Arcane" --include-sold   # also include 
 uv run reverb2odoo sync --all --include-sold                     # all models, sold included
 ```
 
-### `validate` — Refresh existing listings from Reverb
+### `validate` — Refresh existing listings from their live ads
 
 Starting from existing `x_listing` records that have a Reverb URL, fetch the current listing data and update fields
 that have drifted (price, availability, shipping, etc.). Only updates existing records — never creates new ones.
@@ -300,10 +300,32 @@ up to 5 attempts.
 If a model still cannot be read, `validate --all` carries on with the others, lists the failed models and their
 errors in the final summary, and exits with status 1. The daily workflow then opens a PR with the log.
 
+Notes are compared with the Reverb description by text only, in both `sync` and `validate`. Odoo rewrites the HTML it
+stores, so differences in markup or whitespace alone do not trigger an update.
+
 ```bash
 uv run reverb2odoo validate "Frank Brothers Arcane"
 uv run reverb2odoo validate --all --include-sold   # also refresh other fields of sold listings
+uv run reverb2odoo validate --all --dry-run        # preview changes without writing to Odoo
 ```
+
+#### Guitars Canada and Kijiji
+
+`validate` also rechecks Guitars Canada and Kijiji ads, updating only their price and availability. It covers
+listings that are `watching` or `passed`, still marked available, and not archived.
+
+| Site | Available | Unavailable | Needs review |
+|---|---|---|---|
+| Guitars Canada (listing label) | For Sale, For Trade | Sold | Want to Buy, missing or unknown label |
+| Kijiji | Active | Expired, removed | Page not found, unknown status |
+
+Ads under **Needs review** are listed at the end of the run with a reason and a link. These cases also land there:
+
+- The price changed by more than 50%. Availability is still updated.
+- Several listings share one Guitars Canada thread, or that could not be checked. None of them are changed.
+- The page could not be loaded or read.
+
+Requests to each site are spaced two seconds apart, and each saved Guitars Canada `/posts/` link needs an extra one. Once an ad is marked unavailable it is not checked again.
 
 ### `set-default-currency` — Set CAD as the default currency on a model
 
